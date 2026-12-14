@@ -186,6 +186,46 @@ class RelativeBallSizeTests(unittest.TestCase):
             self.assertEqual(measurements[1]["size_class"], "medium")
         self.assertAlmostEqual(classifier.centers[1], 5, delta=0.06)
 
+    def test_spatial_variation_within_one_size_does_not_block_learning(self):
+        classifier = detector.RelativeBallSizeClassifier()
+        tracks = []
+        readings = [4.7115, 9.8751, 4.084, 4.8179, 4.139, 5.7559, 4.0988]
+        for _ in range(30):
+            measurements, tracks = self.step(classifier, tracks, list(enumerate(readings)))
+        self.assertEqual(classifier.status()["state"], "ready")
+        self.assertEqual([m["size_class"] for m in measurements],
+                         ["small", "large", "small", "small", "small", "medium", "small"])
+
+    def test_learned_small_class_accepts_stable_lower_tail_from_live_scene(self):
+        classifier = detector.RelativeBallSizeClassifier()
+        classifier.centers = [4.7545113174623586, 5.680740104329906, 9.881454540272165]
+        tracks = []
+        values = [(0, 4.09), (1, 4.14), (2, 4.19), (3, 5.42), (4, 9.88), (5, 10.8)]
+        for _ in range(25):
+            measurements, tracks = self.step(classifier, tracks, values)
+        self.assertEqual([m["size_class"] for m in measurements],
+                         ["small", "small", "small", "medium", "large", "large"])
+
+    def test_boundary_jitter_keeps_previous_class_without_gray_gaps(self):
+        classifier, _, tracks = self.learn([5, 7, 10])
+        for value in [5.98, 6.02] * 15:
+            measurements, tracks = self.step(classifier, tracks, [(0, value), (1, 7), (2, 10)])
+            self.assertEqual(measurements[0]["size_class"], "small")
+        for _ in range(25):
+            measurements, tracks = self.step(classifier, tracks, [(0, 6.8), (1, 7), (2, 10)])
+        self.assertEqual(measurements[0]["size_class"], "medium")
+
+    def test_classification_respects_configured_physical_limit(self):
+        classifier = detector.RelativeBallSizeClassifier(max_ball_mm=20)
+        tracks = []
+        for _ in range(25):
+            measurements, tracks = self.step(classifier, tracks, [(0, 12), (1, 15), (2, 18)])
+        self.assertEqual([m["size_class"] for m in measurements], list(detector.SIZE_CLASSES))
+        for _ in range(25):
+            measurements, tracks = self.step(classifier, tracks, [(0, 22)])
+        self.assertIsNone(measurements[0]["size_class"])
+        self.assertEqual(measurements[0]["size_pending_reason"], "outside_physical_range")
+
     def test_jitter_outliers_and_batch_reset(self):
         classifier, _, tracks = self.learn([5, 7, 10])
         for value in (5.03, 6.1, 4.98, 5.02, 4.99, 12.0, 5.01, 5.03):

@@ -14,6 +14,8 @@ import numpy as np
 import torch
 from ultralytics import YOLO
 
+from ball_tracking import TemporalBallTracker
+
 ROOT = Path(__file__).resolve().parent
 WINDOW = "USB Camera - Steel Ball Detection"
 DEFAULT_PADDING_PERCENT = 12
@@ -459,7 +461,10 @@ class RelativeBallSizeClassifier:
     MAX_MISSED_FRAMES = 3
     LEARNING_WINDOW_FRAMES = 60
 
-    def __init__(self):
+    def __init__(self, max_ball_mm=12.0):
+        if not np.isfinite(max_ball_mm) or max_ball_mm <= 0:
+            raise ValueError("max_ball_mm must be positive and finite")
+        self.max_ball_mm = float(max_ball_mm)
         self.generation = 0
         self.reset()
 
@@ -473,28 +478,31 @@ class RelativeBallSizeClassifier:
 
     def _three_centers(self, tracks):
         stable = sorted(
-            (track for track in tracks if len(track["samples"]) >= self.MIN_TRACK_SAMPLES),
+            (track for track in tracks
+             if len(track["samples"]) >= self.MIN_TRACK_SAMPLES
+             and 0 < track["estimate"] <= self.max_ball_mm),
             key=lambda track: track["estimate"],
         )
         if len(stable) < 3:
             return None
-        groups = [[stable[0]]]
-        for track in stable[1:]:
-            previous = groups[-1][-1]
-            # This is a noise/separation guard, not a set of nominal diameters.
-            separation = max(0.35, 4.0 * max(previous["noise"], track["noise"]))
-            if track["estimate"] - previous["estimate"] > separation:
-                groups.append([])
-            groups[-1].append(track)
-        if len(groups) != 3:
-            return None
+        # Split at the two strongest size gaps, allowing spatial measurement
+        # variation inside one nominal size. Each cut still needs real evidence
+        # above the noise floor; one/two noisy sizes cannot supply arbitrary cuts.
+        gaps = [right["estimate"] - left["estimate"]
+                for left, right in zip(stable, stable[1:])]
+        cuts = sorted(sorted(range(len(gaps)), key=gaps.__getitem__, reverse=True)[:2])
+        for cut in cuts:
+            noise = max(stable[cut]["noise"], stable[cut + 1]["noise"])
+            if gaps[cut] <= max(0.35, 4.0 * noise):
+                return None
+        groups = [stable[:cuts[0] + 1], stable[cuts[0] + 1:cuts[1] + 1], stable[cuts[1] + 1:]]
         centers = [sum(t["estimate"] for t in group) / len(group) for group in groups]
-        gaps = [centers[1] - centers[0], centers[2] - centers[1]]
+        center_gaps = [centers[1] - centers[0], centers[2] - centers[1]]
         for index, group in enumerate(groups):
-            gap = gaps[0] if index == 0 else gaps[-1] if index == 2 else min(gaps)
-            uncertainty = max(abs(t["estimate"] - centers[index]) + 3.0 * t["noise"]
+            gap = center_gaps[0] if index == 0 else center_gaps[-1] if index == 2 else min(center_gaps)
+            uncertainty = max(abs(t["estimate"] - centers[index]) + 2.0 * t["noise"]
                               for t in group)
-            if uncertainty > 0.35 * gap:
+            if uncertainty > 0.45 * gap:
                 return None
         return centers
 
@@ -522,21 +530,33 @@ class RelativeBallSizeClassifier:
             track.update(size_generation=self.generation, size_class=None,
                          pending_class=None, pending_class_frames=0)
         if self.centers is None:
-            track["size_class"] = None
+            track.update(size_class=None, size_pending_reason="learning_sizes")
             return
-        nearest = min(range(3), key=lambda i: abs(track["estimate"] - self.centers[i]))
-        gap = min(abs(self.centers[nearest] - center)
-                  for i, center in enumerate(self.centers) if i != nearest)
-        # Each side uses its own neighbor gap; uneven triples must not narrow
-        # the middle class on both sides to the smallest gap. Raw-diameter medians
-        # and class confirmation reject brief excursions after learning.
-        lower_gap = self.centers[nearest] - self.centers[nearest - 1] if nearest > 0 else gap
-        upper_gap = self.centers[nearest + 1] - self.centers[nearest] if nearest < 2 else gap
-        lower = self.centers[nearest] - 0.45 * lower_gap
-        upper = self.centers[nearest] + 0.45 * upper_gap
+        estimate = track["estimate"]
         candidate = None
-        if len(track["samples"]) >= 3 and lower <= track["estimate"] <= upper:
-            candidate = SIZE_CLASSES[nearest]
+        reason = "collecting_samples"
+        if not 0 < estimate <= self.max_ball_mm:
+            reason = "outside_physical_range"
+        elif len(track["samples"]) >= 3:
+            # Three relative classes have two decision boundaries. The smallest
+            # and largest classes extend to the configured physical limits.
+            boundaries = [(a + b) / 2 for a, b in zip(self.centers, self.centers[1:])]
+            index = sum(estimate >= boundary for boundary in boundaries)
+            previous = track["size_class"]
+            if previous is not None:
+                old_index = SIZE_CLASSES.index(previous)
+                lower = 0.0
+                if old_index > 0:
+                    lower = (boundaries[old_index - 1]
+                             - 0.05 * (self.centers[old_index] - self.centers[old_index - 1]))
+                upper = self.max_ball_mm
+                if old_index < 2:
+                    upper = (boundaries[old_index]
+                             + 0.05 * (self.centers[old_index + 1] - self.centers[old_index]))
+                if lower < estimate <= upper:
+                    index = old_index
+            candidate = SIZE_CLASSES[index]
+            reason = "confirming_class"
         if candidate == track["size_class"]:
             track["pending_class"], track["pending_class_frames"] = None, 0
         elif candidate != track["pending_class"]:
@@ -546,13 +566,17 @@ class RelativeBallSizeClassifier:
         if track["pending_class_frames"] >= self.CLASS_CONFIRMATION_FRAMES:
             track["size_class"] = candidate
             track["pending_class"], track["pending_class_frames"] = None, 0
+        track["size_pending_reason"] = reason if track["size_class"] is None else None
 
     def update(self, measurements, tracks):
         # Diameter tracks follow the valid metric measurements in the same order.
         valid = []
         for measurement in measurements:
-            measurement.update(size_class=None, size_label="Pending",
-                               size_color_bgr=list(SIZE_PENDING_COLOR), diameter_mm_smoothed=None)
+            measurement.update(
+                size_class=None, size_label="Pending", size_color_bgr=list(SIZE_PENDING_COLOR),
+                diameter_mm_smoothed=None, size_pending_reason="metric_unavailable"
+                if measurement["diameter_mm_raw"] is None else "invalid_diameter",
+            )
             raw = measurement["diameter_mm_raw"]
             if raw is not None and np.isfinite(raw) and raw > 0:
                 valid.append(measurement)
@@ -590,6 +614,7 @@ class RelativeBallSizeClassifier:
             measurement.update(
                 diameter_mm_smoothed=round(track["estimate"], 4),
                 size_class=size_class, size_label=SIZE_LABELS.get(size_class, "Pending"),
+                size_pending_reason=track["size_pending_reason"],
                 size_color_bgr=list(SIZE_COLORS.get(size_class, SIZE_PENDING_COLOR)),
             )
 
@@ -604,6 +629,9 @@ class RelativeBallSizeClassifier:
             "max_missed_frames": self.MAX_MISSED_FRAMES,
             "learning_window_frames": self.LEARNING_WINDOW_FRAMES,
             "reset_key": "C",
+            "max_ball_mm": self.max_ball_mm,
+            "decision_boundaries_mm": [(a + b) / 2 for a, b in zip(self.centers, self.centers[1:])]
+            if self.centers is not None else [],
         }
 
 
@@ -659,28 +687,32 @@ def measure_sphere_on_plane(mask, box, board_pose, camera_matrix):
 
 
 def draw_ball_measurement(view, measurement):
-    x1, y1, x2, y2 = measurement["segmentation_box_xyxy"]
-    index = measurement["ball_index"]
-    diameter_mm = measurement["diameter_mm"]
-    diameter_px = measurement["diameter_px"]
-    diameter = f"{diameter_px:.1f}px/{diameter_mm}mm" if diameter_mm is not None else f"{diameter_px:.1f}px"
+    row_index = measurement["ball_index"]
+    identity = measurement.get("track_id", row_index)
     size_label = measurement.get("size_label", "Pending")
     color = tuple(measurement.get("size_color_bgr", SIZE_PENDING_COLOR))
-    label = f"Ball {index} {size_label}  conf={measurement['score']:.3f}  D={diameter}"
+    held = not measurement.get("measurement_valid", True)
     center = measurement["center_camera_mm"]
-    if center is None:
-        coordinates = "XYZ: waiting for board"
+    if held:
+        diameter = "--"
+        source = f"Hold {measurement['observation_age_seconds']:.2f}s"
+        coordinates = "XYZ: no measurement this frame"
     else:
-        x, y, z = center
-        coordinates = f"X={x:+.2f}  Y={y:+.2f}  Z={z:.2f} mm"
+        diameter_mm, diameter_px = measurement["diameter_mm"], measurement["diameter_px"]
+        diameter = f"{diameter_px:.1f}px/{diameter_mm}mm" if diameter_mm is not None else f"{diameter_px:.1f}px"
+        source = "Tracked" if measurement.get("tracking_state") == "recovered" else f"conf={measurement['score']:.3f}"
+        if center is None:
+            coordinates = "XYZ: waiting for board"
+        else:
+            x, y, z = center
+            coordinates = f"X={x:+.2f}  Y={y:+.2f}  Z={z:.2f} mm"
+    label = f"Ball {identity} {size_label} {source}  D={diameter}"
     font, scale = cv2.FONT_HERSHEY_SIMPLEX, 0.55
     text_width = max(cv2.getTextSize(line, font, scale, 1)[0][0] for line in (label, coordinates))
-    left = 12
-    top = 114 + (index - 1) * 54
+    left, top = 12, 114 + (row_index - 1) * 54
     if top + 28 >= view.shape[0]:
         return
-    cv2.rectangle(view, (left - 2, top - 17), (left + text_width + 2, top + 28),
-                  (25, 25, 25), -1)
+    cv2.rectangle(view, (left - 2, top - 17), (left + text_width + 2, top + 28), (25, 25, 25), -1)
     for line, baseline in ((label, top), (coordinates, top + 22)):
         cv2.putText(view, line, (left, baseline), font, scale, color, 1, cv2.LINE_AA)
 
@@ -977,7 +1009,8 @@ def main():
         print(json.dumps(status, ensure_ascii=False), flush=True)
         previous_sequence = -1
         diameter_tracks = []
-        size_classifier = RelativeBallSizeClassifier()
+        size_classifier = RelativeBallSizeClassifier(max_ball_mm=args.max_ball_mm)
+        ball_tracker = TemporalBallTracker()
         previous_preprocessing = None
         last_board_submitted_sequence = -6
         processed = 0
@@ -1069,14 +1102,30 @@ def main():
                 break
             padding_percent = cv2.getTrackbarPos(PADDING_CONTROL, WINDOW)
             blur_radius = cv2.getTrackbarPos(BLUR_CONTROL, WINDOW)
+            preprocessing = (padding_percent, blur_radius)
+            if preprocessing != previous_preprocessing:
+                diameter_tracks = []
+                size_classifier.reset()
+                ball_tracker.reset()
+                previous_preprocessing = preprocessing
             mask = np.zeros(frame.shape[:2], dtype="uint8")
             measurements = []
             ball_contours = []
             object_masks = []
-            accepted_boxes, accepted_scores = [], []
             rim_fit_rejections = 0
             mask_duplicates_removed = 0
-            for box, score in zip(boxes, scores):
+            for candidate in ball_tracker.proposals(frame, boxes, scores, now):
+                box, score = candidate["box"], candidate["score"]
+                if candidate["source"] == "local_recovery":
+                    if ball_tracker.already_measured(measurements, candidate["track_hint"]):
+                        continue
+                    max_size = max_ball_box_size_px(
+                        box, current_board_pose, calibration["matrix"], args.max_ball_mm,
+                    ) if current_board_pose.get("valid") else 60.0 * pixel_scale
+                    if work_area is None or not detection_is_in_work_area(
+                            box, frame, work_area, current_board_pose,
+                            min_size=5.0 * pixel_scale, max_size=max_size):
+                        continue
                 search_box = expand_ball_box(box, frame.shape, padding_percent)
                 object_preview = {} if not measurements else None
                 object_mask = segment_ball(
@@ -1098,21 +1147,26 @@ def main():
                 if object_preview is not None:
                     preview_images.update(object_preview)
                 mask_left, mask_top, mask_width, mask_height = cv2.boundingRect(object_mask)
+                if candidate["source"] == "local_recovery" and not ball_tracker.recovery_is_consistent(
+                        {"diameter_px": diameter_px, "center_pixel":
+                         [mask_left + (mask_width - 1) / 2, mask_top + (mask_height - 1) / 2]},
+                        candidate["track_hint"]):
+                    continue
                 search_box = (
                     min(search_box[0], mask_left), min(search_box[1], mask_top),
                     max(search_box[2], mask_left + mask_width),
                     max(search_box[3], mask_top + mask_height),
                 )
-                accepted_boxes.append(box)
-                accepted_scores.append(score)
                 object_masks.append(object_mask)
-                mask = cv2.bitwise_or(mask, object_mask)
                 roi_bounds = tuple(int(round(value)) for value in box)
                 physical = measure_sphere_on_plane(
                     object_mask, box, current_board_pose, calibration["matrix"]
                 )
                 measurements.append({
                     "ball_index": len(measurements) + 1,
+                    "frame_sequence": sequence,
+                    "detection_source": candidate["source"],
+                    "recovery_track_id": candidate["track_hint"],
                     "segmentation_method": "circular_image_edges",
                     "box_xyxy": [round(float(v), 2) for v in box],
                     "segmentation_box_xyxy": list(search_box),
@@ -1124,20 +1178,23 @@ def main():
                     "diameter_mm": physical["diameter_mm"] if physical else None,
                     "diameter_mm_raw": physical["diameter_mm_raw"] if physical else None,
                     "center_camera_mm": physical["center_camera_mm"] if physical else None,
-                    "center_pixel": physical["center_pixel"] if physical else None,
+                    "center_pixel": physical["center_pixel"] if physical else
+                    [mask_left + (mask_width - 1) / 2, mask_top + (mask_height - 1) / 2],
                     "board_pose_sequence": current_board_pose.get("sequence"),
                 })
                 contours, _ = cv2.findContours(object_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
                 ball_contours.append(contours)
-            boxes, scores = accepted_boxes, accepted_scores
             duplicate_count += mask_duplicates_removed
-            preprocessing = (padding_percent, blur_radius)
-            if preprocessing != previous_preprocessing:
-                diameter_tracks = []
-                size_classifier.reset()
-                previous_preprocessing = preprocessing
+            measurements, object_masks, ball_contours = ball_tracker.update(
+                measurements, object_masks, ball_contours, frame, now,
+            )
+            boxes = [item["box_xyxy"] for item in measurements]
+            scores = [item["score"] for item in measurements]
+            for object_mask in object_masks:
+                cv2.bitwise_or(mask, object_mask, dst=mask)
             diameter_tracks = stabilize_ball_diameters(measurements, diameter_tracks)
             size_classifier.update(measurements, diameter_tracks)
+            ball_tracker.remember_classes(measurements)
             overlay = frame.copy()
             overlay[mask > 0] = (0, 180, 255)
             view = cv2.addWeighted(overlay, 0.42, frame, 0.58, 0)
@@ -1148,12 +1205,12 @@ def main():
             if polygon is not None:
                 cv2.polylines(view, [np.asarray(polygon, dtype=np.int32)], True, (255, 120, 0), 2)
             for (box, score, measurement), contours in zip(zip(boxes, scores, measurements), ball_contours):
-                x1, y1, x2, y2 = measurement["segmentation_box_xyxy"]
-                diameter_px = measurement["diameter_px"]
+                x1, y1, x2, y2 = map(lambda v: int(round(v)), measurement["display_box_xyxy"])
+                state_label = " hold" if measurement["tracking_state"] == "held" else ""
                 color = tuple(measurement["size_color_bgr"])
                 cv2.drawContours(view, contours, -1, color, 1)
                 cv2.rectangle(view, (x1, y1), (x2 - 1, y2 - 1), color, 2)
-                cv2.putText(view, f"#{measurement['ball_index']} {measurement['size_label']}",
+                cv2.putText(view, f"#{measurement['track_id']} {measurement['size_label']}{state_label}",
                             (max(0, x1), max(108, y1 - 6)),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 1, cv2.LINE_AA)
                 cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
@@ -1161,6 +1218,7 @@ def main():
             cv2.rectangle(view, (0, 0), (view.shape[1], 91), (25, 25, 25), -1)
             diameters = [item["diameter_px"] for item in measurements]
             diameter_text = ", ".join(
+                "--" if not item["measurement_valid"] else
                 f"{item['diameter_mm']}mm" if item["diameter_mm"] is not None
                 else f"{item['diameter_px']:.1f}px"
                 for item in measurements
@@ -1186,6 +1244,7 @@ def main():
             if key in (ord("c"), ord("C")):
                 size_classifier.reset()
                 diameter_tracks = []
+                ball_tracker.reset()
             if key in (ord("s"), ord("S")):
                 stem = "snapshot_" + time.strftime("%Y%m%d_%H%M%S")
                 filename = runtime / (stem + ".jpg")
@@ -1203,6 +1262,7 @@ def main():
                     work_area_source = "manual"
                     save_work_area(work_area_path, work_area, (width, height), work_area_source)
                     diameter_tracks = []
+                    ball_tracker.reset()
             if key in (ord("r"), ord("R")):
                 work_area = find_white_work_area(frame, current_board_pose)
                 work_area_source = "auto-white-paper" if work_area else None
@@ -1211,9 +1271,12 @@ def main():
                 elif work_area_path.exists():
                     work_area_path.unlink()
                 diameter_tracks = []
+                ball_tracker.reset()
             now = time.monotonic()
             if now - last_report >= 2:
                 for index, (measurement, object_mask) in enumerate(zip(measurements, object_masks), start=1):
+                    if not measurement["measurement_valid"]:
+                        continue
                     roi, prepared_roi, roi_bounds = preprocess_ball_roi(
                         frame, measurement["segmentation_box_xyxy"], blur_radius,
                     )
@@ -1243,6 +1306,8 @@ def main():
                                "diameters_mm": [item["diameter_mm"] for item in measurements],
                                "ball_measurements": measurements,
                                "size_classification": size_classifier.status(),
+                               "tracking": ball_tracker.stats,
+                               "measured_ball_count": sum(item["measurement_valid"] for item in measurements),
                                "mask_pixels": cv2.countNonZero(mask),
                                 "inference_ms": inference_ms})
                 write_status(status_path, status)
