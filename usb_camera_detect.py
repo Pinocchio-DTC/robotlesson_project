@@ -413,7 +413,7 @@ def stabilize_ball_diameters(measurements, previous):
     tracks = []
     for measurement in measurements:
         raw = measurement["diameter_mm_raw"]
-        if raw is None:
+        if raw is None or not np.isfinite(raw) or raw <= 0:
             continue
 
         x1, y1, x2, y2 = measurement["box_xyxy"]
@@ -441,6 +441,182 @@ def stabilize_ball_diameters(measurements, previous):
         measurement["diameter_mm"] = track["shown"]
         tracks.append(track)
     return tracks
+
+
+SIZE_CLASSES = ("small", "medium", "large")
+SIZE_LABELS = {"small": "Small", "medium": "Medium", "large": "Large"}
+SIZE_COLORS = {"small": (0, 255, 0), "medium": (0, 255, 255), "large": (0, 0, 255)}
+SIZE_PENDING_COLOR = (190, 190, 190)
+
+
+class RelativeBallSizeClassifier:
+    """Learn three separated physical sizes, then keep their meaning for this batch."""
+
+    MIN_TRACK_SAMPLES = 5
+    LEARNING_FRAMES = 12
+    CLASS_CONFIRMATION_FRAMES = 3
+    SMOOTHING_SAMPLES = 15
+    MAX_MISSED_FRAMES = 3
+    LEARNING_WINDOW_FRAMES = 60
+
+    def __init__(self):
+        self.generation = 0
+        self.reset()
+
+    def reset(self):
+        self.centers = None
+        self.candidates = []
+        self.observations = []
+        self.recent_tracks = []
+        self.frame = 0
+        self.generation += 1
+
+    def _three_centers(self, tracks):
+        stable = sorted(
+            (track for track in tracks if len(track["samples"]) >= self.MIN_TRACK_SAMPLES),
+            key=lambda track: track["estimate"],
+        )
+        if len(stable) < 3:
+            return None
+        groups = [[stable[0]]]
+        for track in stable[1:]:
+            previous = groups[-1][-1]
+            # This is a noise/separation guard, not a set of nominal diameters.
+            separation = max(0.35, 4.0 * max(previous["noise"], track["noise"]))
+            if track["estimate"] - previous["estimate"] > separation:
+                groups.append([])
+            groups[-1].append(track)
+        if len(groups) != 3:
+            return None
+        centers = [sum(t["estimate"] for t in group) / len(group) for group in groups]
+        gaps = [centers[1] - centers[0], centers[2] - centers[1]]
+        for index, group in enumerate(groups):
+            gap = gaps[0] if index == 0 else gaps[-1] if index == 2 else min(gaps)
+            uncertainty = max(abs(t["estimate"] - centers[index]) + 3.0 * t["noise"]
+                              for t in group)
+            if uncertainty > 0.35 * gap:
+                return None
+        return centers
+
+    def _learn(self, tracks):
+        centers = self._three_centers(tracks)
+        self.observations = [(frame, values) for frame, values in self.observations
+                             if self.frame - frame < self.LEARNING_WINDOW_FRAMES]
+        if centers is not None:
+            self.observations.append((self.frame, centers))
+        if not self.observations:
+            self.candidates = []
+            return
+        # Count coherent three-size observations across brief detection gaps.
+        # Never synthesize a third class from observations of fewer sizes.
+        reference = self.observations[-1][1]
+        gap = min(reference[1] - reference[0], reference[2] - reference[1])
+        tolerance = max(0.10, 0.15 * gap)
+        self.candidates = [values for _, values in self.observations
+                           if max(abs(a - b) for a, b in zip(values, reference)) <= tolerance]
+        if len(self.candidates) >= self.LEARNING_FRAMES:
+            self.centers = [sum(values) / len(values) for values in zip(*self.candidates)]
+
+    def _assign(self, track):
+        if track.get("size_generation") != self.generation:
+            track.update(size_generation=self.generation, size_class=None,
+                         pending_class=None, pending_class_frames=0)
+        if self.centers is None:
+            track["size_class"] = None
+            return
+        nearest = min(range(3), key=lambda i: abs(track["estimate"] - self.centers[i]))
+        gap = min(abs(self.centers[nearest] - center)
+                  for i, center in enumerate(self.centers) if i != nearest)
+        # Each side uses its own neighbor gap; uneven triples must not narrow
+        # the middle class on both sides to the smallest gap. Raw-diameter medians
+        # and class confirmation reject brief excursions after learning.
+        lower_gap = self.centers[nearest] - self.centers[nearest - 1] if nearest > 0 else gap
+        upper_gap = self.centers[nearest + 1] - self.centers[nearest] if nearest < 2 else gap
+        lower = self.centers[nearest] - 0.45 * lower_gap
+        upper = self.centers[nearest] + 0.45 * upper_gap
+        candidate = None
+        if len(track["samples"]) >= 3 and lower <= track["estimate"] <= upper:
+            candidate = SIZE_CLASSES[nearest]
+        if candidate == track["size_class"]:
+            track["pending_class"], track["pending_class_frames"] = None, 0
+        elif candidate != track["pending_class"]:
+            track["pending_class"], track["pending_class_frames"] = candidate, 1
+        else:
+            track["pending_class_frames"] += 1
+        if track["pending_class_frames"] >= self.CLASS_CONFIRMATION_FRAMES:
+            track["size_class"] = candidate
+            track["pending_class"], track["pending_class_frames"] = None, 0
+
+    def update(self, measurements, tracks):
+        # Diameter tracks follow the valid metric measurements in the same order.
+        valid = []
+        for measurement in measurements:
+            measurement.update(size_class=None, size_label="Pending",
+                               size_color_bgr=list(SIZE_PENDING_COLOR), diameter_mm_smoothed=None)
+            raw = measurement["diameter_mm_raw"]
+            if raw is not None and np.isfinite(raw) and raw > 0:
+                valid.append(measurement)
+        if len(valid) != len(tracks):
+            raise ValueError("Diameter tracks must match valid measurements in order")
+        self.frame += 1
+        available = [track for track in self.recent_tracks
+                     if self.frame - track["last_seen"] <= self.MAX_MISSED_FRAMES + 1]
+        active = []
+        for measurement, diameter_track in zip(valid, tracks):
+            cx, cy = diameter_track["center"]
+            x1, y1, x2, y2 = measurement["box_xyxy"]
+            max_move = 0.4 * min(x2 - x1, y2 - y1)
+            distances = [(cx - t["center"][0]) ** 2 + (cy - t["center"][1]) ** 2
+                         for t in available]
+            nearest = min(range(len(distances)), key=distances.__getitem__, default=None)
+            if nearest is not None and distances[nearest] <= max_move ** 2:
+                track = available.pop(nearest)
+            else:
+                track = {"samples": []}
+            track.update(center=(cx, cy), last_seen=self.frame)
+            track["samples"] = (track["samples"] + [measurement["diameter_mm_raw"]])[-self.SMOOTHING_SAMPLES:]
+            active.append(track)
+        self.recent_tracks = active + available
+        for track in active:
+            track["estimate"] = float(median(track["samples"]))
+            track["noise"] = max(0.02, 1.4826 * median(
+                [abs(value - track["estimate"]) for value in track["samples"]],
+            ))
+        if self.centers is None:
+            self._learn(active)
+        for measurement, track in zip(valid, active):
+            self._assign(track)
+            size_class = track["size_class"]
+            measurement.update(
+                diameter_mm_smoothed=round(track["estimate"], 4),
+                size_class=size_class, size_label=SIZE_LABELS.get(size_class, "Pending"),
+                size_color_bgr=list(SIZE_COLORS.get(size_class, SIZE_PENDING_COLOR)),
+            )
+
+    def status(self):
+        return {
+            "state": "ready" if self.centers is not None else "learning",
+            "centers_mm": dict(zip(SIZE_CLASSES, self.centers)) if self.centers is not None else {},
+            "stable_frames": len(self.candidates),
+            "required_stable_frames": self.LEARNING_FRAMES,
+            "minimum_track_samples": self.MIN_TRACK_SAMPLES,
+            "smoothing_samples": self.SMOOTHING_SAMPLES,
+            "max_missed_frames": self.MAX_MISSED_FRAMES,
+            "learning_window_frames": self.LEARNING_WINDOW_FRAMES,
+            "reset_key": "C",
+        }
+
+
+def draw_size_class_legend(view, classifier):
+    for x, size_class in zip((12, 112, 242), SIZE_CLASSES):
+        cv2.putText(view, SIZE_LABELS[size_class], (x, 79),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, SIZE_COLORS[size_class], 1, cv2.LINE_AA)
+    if classifier.centers is None:
+        text = f"Learning {len(classifier.candidates)}/{classifier.LEARNING_FRAMES}: show all 3 sizes"
+    else:
+        text = "Ready S/M/L: " + " / ".join(f"{value:.2f}" for value in classifier.centers) + " mm"
+    cv2.putText(view, text, (335, 79), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
+                (220, 220, 220), 1, cv2.LINE_AA)
 
 
 def measure_sphere_on_plane(mask, box, board_pose, camera_matrix):
@@ -488,7 +664,9 @@ def draw_ball_measurement(view, measurement):
     diameter_mm = measurement["diameter_mm"]
     diameter_px = measurement["diameter_px"]
     diameter = f"{diameter_px:.1f}px/{diameter_mm}mm" if diameter_mm is not None else f"{diameter_px:.1f}px"
-    label = f"Ball {index}  conf={measurement['score']:.3f}  D={diameter}"
+    size_label = measurement.get("size_label", "Pending")
+    color = tuple(measurement.get("size_color_bgr", SIZE_PENDING_COLOR))
+    label = f"Ball {index} {size_label}  conf={measurement['score']:.3f}  D={diameter}"
     center = measurement["center_camera_mm"]
     if center is None:
         coordinates = "XYZ: waiting for board"
@@ -498,13 +676,13 @@ def draw_ball_measurement(view, measurement):
     font, scale = cv2.FONT_HERSHEY_SIMPLEX, 0.55
     text_width = max(cv2.getTextSize(line, font, scale, 1)[0][0] for line in (label, coordinates))
     left = 12
-    top = 88 + (index - 1) * 54
+    top = 114 + (index - 1) * 54
     if top + 28 >= view.shape[0]:
         return
     cv2.rectangle(view, (left - 2, top - 17), (left + text_width + 2, top + 28),
                   (25, 25, 25), -1)
     for line, baseline in ((label, top), (coordinates, top + 22)):
-        cv2.putText(view, line, (left, baseline), font, scale, (0, 255, 0), 1, cv2.LINE_AA)
+        cv2.putText(view, line, (left, baseline), font, scale, color, 1, cv2.LINE_AA)
 
 
 def ball_boxes_are_duplicates(box, other):
@@ -799,6 +977,7 @@ def main():
         print(json.dumps(status, ensure_ascii=False), flush=True)
         previous_sequence = -1
         diameter_tracks = []
+        size_classifier = RelativeBallSizeClassifier()
         previous_preprocessing = None
         last_board_submitted_sequence = -6
         processed = 0
@@ -955,8 +1134,10 @@ def main():
             preprocessing = (padding_percent, blur_radius)
             if preprocessing != previous_preprocessing:
                 diameter_tracks = []
+                size_classifier.reset()
                 previous_preprocessing = preprocessing
             diameter_tracks = stabilize_ball_diameters(measurements, diameter_tracks)
+            size_classifier.update(measurements, diameter_tracks)
             overlay = frame.copy()
             overlay[mask > 0] = (0, 180, 255)
             view = cv2.addWeighted(overlay, 0.42, frame, 0.58, 0)
@@ -969,14 +1150,15 @@ def main():
             for (box, score, measurement), contours in zip(zip(boxes, scores, measurements), ball_contours):
                 x1, y1, x2, y2 = measurement["segmentation_box_xyxy"]
                 diameter_px = measurement["diameter_px"]
-                cv2.drawContours(view, contours, -1, (0, 255, 255), 1)
-                cv2.rectangle(view, (x1, y1), (x2 - 1, y2 - 1), (0, 255, 0), 2)
-                cv2.putText(view, f"#{measurement['ball_index']}",
-                            (max(0, x1), max(82, y1 - 6)),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 1, cv2.LINE_AA)
+                color = tuple(measurement["size_color_bgr"])
+                cv2.drawContours(view, contours, -1, color, 1)
+                cv2.rectangle(view, (x1, y1), (x2 - 1, y2 - 1), color, 2)
+                cv2.putText(view, f"#{measurement['ball_index']} {measurement['size_label']}",
+                            (max(0, x1), max(108, y1 - 6)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 1, cv2.LINE_AA)
                 cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
                 cv2.drawMarker(view, (cx, cy), (0, 255, 255), cv2.MARKER_CROSS, 12, 1)
-            cv2.rectangle(view, (0, 0), (view.shape[1], 65), (25, 25, 25), -1)
+            cv2.rectangle(view, (0, 0), (view.shape[1], 91), (25, 25, 25), -1)
             diameters = [item["diameter_px"] for item in measurements]
             diameter_text = ", ".join(
                 f"{item['diameter_mm']}mm" if item["diameter_mm"] is not None
@@ -991,15 +1173,19 @@ def main():
                 board_text = "board: --"
             text = f"{width}x{height} | Balls: {len(boxes)} | D: {diameter_text} | {board_text} | {fps:.1f} FPS"
             cv2.putText(view, text, (12, 27), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
-            shortcut_text = "W: select white area  R: auto area  S: save  Q: quit"
+            shortcut_text = "W: select white area  R: auto area  C: relearn sizes  S: save  Q: quit"
             cv2.putText(view, shortcut_text, (12, 53),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, (220, 220, 220), 1)
+            draw_size_class_legend(view, size_classifier)
             for measurement in measurements:
                 draw_ball_measurement(view, measurement)
             show_preview_windows(view, frame, preview_images)
             key = cv2.waitKey(1) & 0xFF
             if key in (27, ord("q"), ord("Q")) or cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
                 break
+            if key in (ord("c"), ord("C")):
+                size_classifier.reset()
+                diameter_tracks = []
             if key in (ord("s"), ord("S")):
                 stem = "snapshot_" + time.strftime("%Y%m%d_%H%M%S")
                 filename = runtime / (stem + ".jpg")
@@ -1056,6 +1242,7 @@ def main():
                                "diameters_px": diameters,
                                "diameters_mm": [item["diameter_mm"] for item in measurements],
                                "ball_measurements": measurements,
+                               "size_classification": size_classifier.status(),
                                "mask_pixels": cv2.countNonZero(mask),
                                 "inference_ms": inference_ms})
                 write_status(status_path, status)
@@ -1063,7 +1250,7 @@ def main():
                 cv2.imencode(".png", mask)[1].tofile(str(runtime / "latest_mask.png"))
                 print(json.dumps({k: status[k] for k in (
                     "frames", "fps", "ball_count", "scores",
-                    "coordinate_system", "ball_measurements",
+                    "coordinate_system", "size_classification", "ball_measurements",
                 )}), flush=True)
                 last_report = now
         status["state"] = "stopped"

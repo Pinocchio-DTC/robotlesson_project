@@ -81,5 +81,129 @@ class SteelBallMeasurementTests(unittest.TestCase):
             self.assertEqual(detector.measure_ball_diameter(mask), (0.0, 0))
 
 
+class RelativeBallSizeTests(unittest.TestCase):
+    @staticmethod
+    def step(classifier, tracks, values, reverse=False):
+        measurements = []
+        for identity, value in values:
+            x = 30 + identity * 90
+            measurements.append({
+                "ball_index": identity + 1, "box_xyxy": [x, 220, x + 40, 260],
+                "diameter_mm_raw": value,
+                "diameter_mm": detector.round_diameter_mm(value)
+                if value is not None and np.isfinite(value) and value > 0 else None,
+            })
+        if reverse:
+            measurements.reverse()
+        tracks = detector.stabilize_ball_diameters(measurements, tracks)
+        classifier.update(measurements, tracks)
+        return measurements, tracks
+
+    def learn(self, diameters):
+        classifier = detector.RelativeBallSizeClassifier()
+        tracks = []
+        for frame in range(25):
+            values = [(i, value + 0.025 * np.sin(frame + i))
+                      for i, value in enumerate(diameters)]
+            measurements, tracks = self.step(classifier, tracks, values, reverse=bool(frame % 2))
+        self.assertEqual(classifier.status()["state"], "ready")
+        return classifier, measurements, tracks
+
+    def test_arbitrary_triples_and_multiple_balls_share_ordered_colors(self):
+        for triple in ((5, 6, 7), (7, 8, 9), (4.6, 6.8, 10.2), (5.1, 5.8, 8.45)):
+            with self.subTest(triple=triple):
+                diameters = [triple[2], triple[0], triple[1], triple[0], triple[2]]
+                classifier, measurements, _ = self.learn(diameters)
+                for measured, expected in zip(classifier.centers, triple):
+                    self.assertAlmostEqual(measured, expected, delta=0.06)
+                for item in measurements:
+                    nominal = diameters[item["ball_index"] - 1]
+                    expected = detector.SIZE_CLASSES[triple.index(nominal)]
+                    self.assertEqual(item["size_class"], expected)
+                    self.assertEqual(item["size_color_bgr"], list(detector.SIZE_COLORS[expected]))
+
+    def test_one_or_two_noisy_sizes_are_not_forced_into_three_classes(self):
+        for diameters in ((7, 7, 7, 7), (5, 5, 8, 8, 8)):
+            classifier = detector.RelativeBallSizeClassifier()
+            tracks = []
+            for frame in range(45):
+                values = [(i, value + 0.08 * np.sin(frame * 0.6 + i))
+                          for i, value in enumerate(diameters)]
+                measurements, tracks = self.step(classifier, tracks, values)
+            self.assertIsNone(classifier.centers)
+            self.assertTrue(all(item["size_class"] is None for item in measurements))
+
+    def test_transient_third_size_does_not_complete_learning(self):
+        classifier = detector.RelativeBallSizeClassifier()
+        tracks = []
+        for _ in range(10):
+            _, tracks = self.step(classifier, tracks, [(0, 5), (1, 7), (2, 9)])
+        for _ in range(65):
+            _, tracks = self.step(classifier, tracks, [(0, 5), (1, 7)])
+        self.assertIsNone(classifier.centers)
+        self.assertEqual(classifier.status()["stable_frames"], 0)
+
+    def test_brief_missed_detections_do_not_restart_batch_learning(self):
+        classifier = detector.RelativeBallSizeClassifier()
+        tracks = []
+        for frame in range(50):
+            values = [(0, 4), (1, 6), (2, 10)]
+            if frame % 5 == 4:
+                values.pop()
+            measurements, tracks = self.step(classifier, tracks, values, reverse=bool(frame % 2))
+        self.assertEqual(classifier.status()["state"], "ready")
+        self.assertEqual(classifier.centers, [4, 6, 10])
+        for _ in range(3):
+            measurements, tracks = self.step(classifier, tracks, [(0, 4), (1, 6), (2, 10)])
+        self.assertEqual([m["size_class"] for m in measurements], list(detector.SIZE_CLASSES))
+
+    def test_missing_classes_and_board_loss_keep_learned_size_meanings(self):
+        classifier, _, tracks = self.learn([5, 7, 10])
+        centers = classifier.centers.copy()
+        for _ in range(12):
+            measurements, tracks = self.step(classifier, tracks, [(1, 7.04), (2, 9.98)])
+            self.assertEqual([m["size_class"] for m in measurements], ["medium", "large"])
+        measurements, tracks = self.step(classifier, tracks, [(1, None), (2, None)])
+        self.assertTrue(all(m["size_class"] is None for m in measurements))
+        _, tracks = self.step(classifier, tracks, [])
+        for _ in range(8):
+            measurements, tracks = self.step(classifier, tracks, [(2, 10.02)])
+        self.assertEqual(measurements[0]["size_class"], "large")
+        self.assertEqual(classifier.centers, centers)
+
+    def test_raw_diameters_classify_even_when_rounded_displays_match(self):
+        classifier = detector.RelativeBallSizeClassifier()
+        tracks = []
+        for _ in range(25):
+            measurements, tracks = self.step(classifier, tracks, [(0, 5.1), (1, 5.49), (2, 8.2)])
+        self.assertEqual([m["diameter_mm"] for m in measurements[:2]], [5, 5])
+        self.assertEqual([m["size_class"] for m in measurements], list(detector.SIZE_CLASSES))
+
+    def test_uneven_size_gaps_use_each_neighbor_boundary(self):
+        classifier, _, tracks = self.learn([4, 5, 10])
+        for value in [5.0] + [5.55, 5.6] * 12:
+            measurements, tracks = self.step(classifier, tracks, [(0, 4), (1, value), (2, 10)])
+            self.assertEqual(measurements[1]["size_class"], "medium")
+        self.assertAlmostEqual(classifier.centers[1], 5, delta=0.06)
+
+    def test_jitter_outliers_and_batch_reset(self):
+        classifier, _, tracks = self.learn([5, 7, 10])
+        for value in (5.03, 6.1, 4.98, 5.02, 4.99, 12.0, 5.01, 5.03):
+            measurements, tracks = self.step(classifier, tracks, [(0, value), (1, 7), (2, 10)])
+            self.assertEqual(measurements[0]["size_class"], "small")
+        for _ in range(22):
+            measurements, tracks = self.step(classifier, tracks, [(0, 13), (1, 7), (2, 10)])
+        self.assertIsNone(measurements[0]["size_class"])
+        classifier.reset()
+        measurements, tracks = self.step(classifier, tracks, [(0, 4), (1, 6), (2, 11)])
+        self.assertTrue(all(m["size_class"] is None for m in measurements))
+        for _ in range(30):
+            measurements, tracks = self.step(classifier, tracks, [(0, 4), (1, 6), (2, 11)])
+        self.assertEqual([m["size_class"] for m in measurements], list(detector.SIZE_CLASSES))
+        self.assertEqual(classifier.centers, [4, 6, 11])
+        measurements, _ = self.step(classifier, tracks, [(0, float("nan")), (1, -1), (2, None)])
+        self.assertTrue(all(m["size_class"] is None for m in measurements))
+
+
 if __name__ == "__main__":
     unittest.main()
