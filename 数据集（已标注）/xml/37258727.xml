@@ -1,0 +1,31 @@
+<annotation>
+  <anno/>
+  <filename>37258727.jpg</filename>
+    <object>
+    <name>小钢球</name>
+    <bndbox>
+      <ymin>102.87533156498674</ymin>
+      <xmin>172.22929936305732</xmin>
+      <ymax>119.17241379310344</ymax>
+      <xmax>183.43949044585986</xmax>
+    </bndbox>
+  </object>
+  <object>
+    <name>小钢球</name>
+    <bndbox>
+      <ymin>110.0053050397878</ymin>
+      <xmin>189.55414012738854</xmin>
+      <ymax>122.22811671087533</ymax>
+      <xmax>203.82165605095543</xmax>
+    </bndbox>
+  </object>
+  <object>
+    <name>小钢球</name>
+    <bndbox>
+      <ymin>136.48806366047745</ymin>
+      <xmin>201.78343949044586</xmin>
+      <ymax>152.78514588859417</ymax>
+      <xmax>209.93630573248407</xmax>
+    </bndbox>
+  </object>
+</annotation>

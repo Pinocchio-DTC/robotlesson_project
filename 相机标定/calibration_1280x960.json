@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "model": "OpenCV pinhole, Brown-Conrady k1,k2,p1,p2,k3",
+  "image_width": 1280,
+  "image_height": 960,
+  "camera_matrix": [
+    [
+      907.1423721603323,
+      0.0,
+      649.343745564915
+    ],
+    [
+      0.0,
+      906.6443206461354,
+      485.4037505181558
+    ],
+    [
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "distortion_coefficients": [
+    0.09695479961515997,
+    -0.16753451999133467,
+    0.00030502545077699353,
+    0.00031187965563616286,
+    0.03003147677750935
+  ],
+  "resolution_transfer": {
+    "source_calibration": "calibration.json",
+    "source_image_size": [
+      640,
+      480
+    ],
+    "image_transform": [
+      [
+        2.000614068623698,
+        0.0,
+        -0.0002938699985549251
+      ],
+      [
+        0.0,
+        1.9993874226218604,
+        -0.34836118647889486
+      ],
+      [
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "scene_match_count": 322,
+    "scene_match_rms_px": 0.5971102760268335,
+    "check_chessboard_rms_px": 0.327186789691298,
+    "capture_fps_measured": 6.8821644407157985,
+    "verification_date": "2026-12-11"
+  }
+}

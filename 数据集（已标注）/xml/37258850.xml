@@ -1,0 +1,13 @@
+<annotation>
+  <anno/>
+  <filename>37258850.jpg</filename>
+    <object>
+    <name>小钢球</name>
+    <bndbox>
+      <ymin>313.7188328912467</ymin>
+      <xmin>220.12738853503186</xmin>
+      <ymax>343.2572944297082</ymax>
+      <xmax>245.60509554140128</xmax>
+    </bndbox>
+  </object>
+</annotation>

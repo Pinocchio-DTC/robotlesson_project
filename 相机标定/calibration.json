@@ -1,0 +1,327 @@
+{
+  "schema_version": 1,
+  "created_local": "2026-12-04T09:37:21.631613+08:00",
+  "model": "OpenCV pinhole, Brown-Conrady k1,k2,p1,p2,k3",
+  "board": {
+    "columns": 8,
+    "rows": 11,
+    "square_size_m": 0.03
+  },
+  "image_width": 640,
+  "image_height": 480,
+  "camera_matrix": [
+    [
+      453.4319669082362,
+      0.0,
+      324.57236486476535
+    ],
+    [
+      0.0,
+      453.46105031371246,
+      242.95046883292505
+    ],
+    [
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "distortion_coefficients": [
+    0.09695479961515997,
+    -0.16753451999133467,
+    0.00030502545077699353,
+    0.00031187965563616286,
+    0.03003147677750935
+  ],
+  "training_rms_px": 0.1483661860047243,
+  "heldout_rms_px": 0.16157315277570128,
+  "training_views": [
+    {
+      "file": "013.png",
+      "rms_px": 0.17037492825369438
+    },
+    {
+      "file": "028.png",
+      "rms_px": 0.11895624137757715
+    },
+    {
+      "file": "021.png",
+      "rms_px": 0.19632626079442977
+    },
+    {
+      "file": "022.png",
+      "rms_px": 0.11056097642740349
+    },
+    {
+      "file": "033.png",
+      "rms_px": 0.07969799929887049
+    },
+    {
+      "file": "029.png",
+      "rms_px": 0.14602613116026916
+    },
+    {
+      "file": "007.png",
+      "rms_px": 0.16726535190596847
+    },
+    {
+      "file": "002.png",
+      "rms_px": 0.17139381156541975
+    },
+    {
+      "file": "012.png",
+      "rms_px": 0.15751889608128425
+    },
+    {
+      "file": "001.png",
+      "rms_px": 0.1591992384376509
+    },
+    {
+      "file": "019.png",
+      "rms_px": 0.15167535770867996
+    },
+    {
+      "file": "018.png",
+      "rms_px": 0.10564002509801337
+    },
+    {
+      "file": "014.png",
+      "rms_px": 0.22691837327673534
+    },
+    {
+      "file": "003.png",
+      "rms_px": 0.17868317750524665
+    },
+    {
+      "file": "016.png",
+      "rms_px": 0.1610989099610782
+    },
+    {
+      "file": "015.png",
+      "rms_px": 0.16166116709618908
+    },
+    {
+      "file": "025.png",
+      "rms_px": 0.07099489772793516
+    },
+    {
+      "file": "009.png",
+      "rms_px": 0.15975705822966535
+    },
+    {
+      "file": "031.png",
+      "rms_px": 0.10376208097438724
+    },
+    {
+      "file": "027.png",
+      "rms_px": 0.09872422527977659
+    },
+    {
+      "file": "020.png",
+      "rms_px": 0.1574381993963905
+    },
+    {
+      "file": "006.png",
+      "rms_px": 0.1448357503967874
+    },
+    {
+      "file": "011.png",
+      "rms_px": 0.1818809864068092
+    },
+    {
+      "file": "008.png",
+      "rms_px": 0.13668016367605812
+    },
+    {
+      "file": "032.png",
+      "rms_px": 0.09590094973468337
+    },
+    {
+      "file": "005.png",
+      "rms_px": 0.1253920472843105
+    }
+  ],
+  "heldout_views": [
+    {
+      "file": "004.png",
+      "rms_px": 0.20042221248149872
+    },
+    {
+      "file": "017.png",
+      "rms_px": 0.20687666535377502
+    },
+    {
+      "file": "030.png",
+      "rms_px": 0.18747304379940033
+    },
+    {
+      "file": "023.png",
+      "rms_px": 0.09585453569889069
+    },
+    {
+      "file": "024.png",
+      "rms_px": 0.07500291615724564
+    },
+    {
+      "file": "026.png",
+      "rms_px": 0.09079509228467941
+    },
+    {
+      "file": "010.png",
+      "rms_px": 0.20388905704021454
+    }
+  ],
+  "excluded_training_views": [],
+  "duplicate_views": [],
+  "coverage": {
+    "hull_fraction": 0.6227868873169301,
+    "horizontal_span": 0.8452600240707397,
+    "vertical_span": 0.8595500588417053,
+    "occupied_grid_cells": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
+    ]
+  },
+  "tilt_std_xy_deg": [
+    10.587633394296164,
+    13.265190745636838
+  ],
+  "max_board_tilt_deg": 39.199736675616734,
+  "board_scale_ratio": 1.7026872299285662,
+  "intrinsic_standard_deviations": [
+    0.20583995234809185,
+    0.2062476816733498,
+    0.17690895059457565,
+    0.1556923759885715,
+    0.0016252955599667944,
+    0.008857812444541048,
+    0.00011858848586341299,
+    0.0001377554448673239,
+    0.013941072446475179,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+  ],
+  "relative_focal_std": [
+    0.0004539599485047973,
+    0.00045482998270890955
+  ],
+  "quality_checks": {
+    "training_rms_le_0.5px": true,
+    "worst_training_view_le_1px": true,
+    "heldout_rms_le_0.7px": true,
+    "worst_heldout_view_le_1px": true,
+    "coverage_hull_ge_50pct": true,
+    "coverage_grid_ge_8_of_9": true,
+    "horizontal_span_ge_70pct": true,
+    "vertical_span_ge_65pct": true,
+    "tilt_variation_both_axes_ge_8deg": true,
+    "max_board_tilt_ge_25deg": true,
+    "board_scale_ratio_ge_1.5": true,
+    "relative_focal_std_le_3pct": true,
+    "principal_point_in_central_half": true,
+    "focal_lengths_positive_and_plausible": true
+  },
+  "quality_passed": true,
+  "validation_method": "Fixed intrinsics; independently solve each held-out board pose; all-corner pixel RMS.",
+  "limitations": [
+    "Quality checks are heuristics, not a guarantee of metric or robotic positioning accuracy.",
+    "Held-out views come from the same collection; repeat with a separate collection and a known physical target.",
+    "Incorrect square size and board warp cannot be reliably detected from reprojection RMS.",
+    "Intrinsic standard deviations are local solver estimates, not physical accuracy bounds.",
+    "Use the same device, resolution, crop, focus and zoom. This is not depth or hand-eye calibration."
+  ],
+  "capture_config": {
+    "board": {
+      "columns": 8,
+      "rows": 11,
+      "square_size_m": 0.03
+    },
+    "image_size": [
+      640,
+      480
+    ],
+    "device": "/dev/v4l/by-id/usb-Sonix_Technology_Co.__Ltd.ÿ_USB_2.0_Cameraÿ_AY2M54301G4-video-index0",
+    "device_resolved": "/dev/video2",
+    "created_local": "2026-12-04T09:29:02.782954+08:00",
+    "min_sharpness": 50,
+    "focus_lock_request_succeeded": false,
+    "autofocus_readback": -1.0,
+    "focus_readback": -1.0,
+    "camera_inventory": [
+      {
+        "device": "/dev/video0",
+        "name": "Integrated Camera: Integrated C",
+        "stable_paths": [
+          "/dev/v4l/by-id/usb-_Integrated_Camera_0001-video-index0"
+        ]
+      },
+      {
+        "device": "/dev/video1",
+        "name": "Integrated Camera: Integrated C",
+        "stable_paths": []
+      },
+      {
+        "device": "/dev/video2",
+        "name": "USB 2.0 Cameraÿ: USB Cameraÿ",
+        "stable_paths": [
+          "/dev/v4l/by-id/usb-Sonix_Technology_Co.__Ltd.ÿ_USB_2.0_Cameraÿ_AY2M54301G4-video-index0"
+        ]
+      },
+      {
+        "device": "/dev/video3",
+        "name": "USB 2.0 Cameraÿ: USB Cameraÿ",
+        "stable_paths": []
+      }
+    ]
+  },
+  "rejected_images": [],
+  "input_image_sha256": {
+    "031.png": "7519502ed12a785b7db7132cb952390fbf0bf4e28a0c6e01031f968b355200c0",
+    "007.png": "ae4f71167ce7c926ad3e985d371ffbef317a70eb8fb8071f55b3fddb09beb4e0",
+    "009.png": "8032779d49b7eefed95daf55b3575fdf683bfee8b4dba7bd9a8dc19f10b2a234",
+    "017.png": "b1543cbf0fddc0eed3e4166242a13880b809bfc26a630f9155fcf1c22bd2f7e6",
+    "014.png": "32e5b5f5b7d70dd06cb112946720be6549ffda25d063900559963f162276c187",
+    "001.png": "9873ffb448751bff5b353981c86dbd1243e18424ee0599024507756d1536be6b",
+    "022.png": "3e376d2b5d745f83337ec6f9e319ef999e9487d2e97c00b46782d3c5f7231384",
+    "018.png": "0cc4099feb9f327258ff6b15f6d37da1b4386d897f65e96af3e6da663684e20a",
+    "008.png": "d4771fdddcea0edb318091f969ab3c6c688f424addbf0bb517aee2344dfe3321",
+    "021.png": "97a6e60be631a3d5960397209d19a4a6e691451841530ed8fb37f8f9c609035f",
+    "032.png": "0ddff1e97801688c54914c3b744727de5c7f2b54b8f70ff67146feff47ba4c3f",
+    "004.png": "70e4d5014343d1e9e2bd956b0d60b033407bf14ad2b95da1782c1cd6bf069a3d",
+    "011.png": "60fe578523d50441370e8a8477ab7aac4fa022acb63a0d06bcde6a1dc09101dd",
+    "003.png": "aaa11482e006d2dd9c94a6228aaab1c6875b57e4ec9f27605a096d0d0c1ff980",
+    "019.png": "a056151d3d2e083a7e6f58dbe5b44f78f88c7cd28d9b8ce5bd9ad054a65fb8d3",
+    "013.png": "35af82d7cf273963e829fce54656887a756a104c8b21c36ea610a7a7678e5bca",
+    "016.png": "ca306ea27d24e5fa374f6d07863d485978975d3430921dcebece01d4b5d7249f",
+    "030.png": "3569d6f88c50da02e9205df9a7a7504fcf4c0e53efd1d860fd984422a3f3a751",
+    "026.png": "0ce3d9ff1ffcbedd4be6b03d7918af0f887811bce02ebce2452d33e8aaed8f4b",
+    "020.png": "1318b00d40b4d0413779e4b441215140a859f91e9e0654835038094442d71525",
+    "027.png": "899858b251ed11d57cb61a0955ee791964deec923ac7e6053cb54455707d156c",
+    "023.png": "ad4f82b35b266902fa9a22418f8c1283346b25b18af0fee9515d4dd70a400891",
+    "024.png": "8979ee545049703a0331a61be93bca0c6a3b10dfc352fdcdbc62269ae6cbb3cc",
+    "012.png": "d535f70f76dd585e6c12952dbef1debe081fc13ca70b25e4d981f8a4072b4be2",
+    "033.png": "97298a3df7506e8278950dbd39820ba92bca461ebfb199021d5c1b6e504e7715",
+    "015.png": "5d9276b778f08624c68ea4ea1b31591f737a5b3d500ac6157743f257dc2adc8a",
+    "002.png": "7cbb132ee3fb239667de7b45da2298b3b5cc8c514528a32380038f8e924c8a2a",
+    "028.png": "e25617e9ff32a25358969b554146395c6b4b16cdb6247fc5c6883019e48ce38a",
+    "010.png": "fef6cd934b7f64b1d68c561b8b77e35dbfd0dad57b51643adfff7290b25a9f6d",
+    "025.png": "48fc2b2a7e345df0dc83151f9f536c723b58764a302466adc10e1cb772720c13",
+    "005.png": "3458fdb2524a92aa130bce1f35f3918aa2b6c2361cca1154fb870abad2a71585",
+    "006.png": "b31bbc432612074793437b43137cdf758420e4b8c98b06dffbc99b72398e945f",
+    "029.png": "fd1c998d46812ade2d89311d4bc693fb287d861ab320c9d3922e8ea2f88a756d"
+  }
+}

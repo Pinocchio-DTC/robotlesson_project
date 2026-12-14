@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="210mm" height="297mm" viewBox="0 0 210 297">
+  <title>10 mm checkerboard — 8×6 inner corners</title>
+  <defs>
+    <pattern id="checker" x="60" y="113.5"
+             width="20" height="20" patternUnits="userSpaceOnUse">
+      <rect width="20" height="20" fill="white"/>
+      <rect width="10" height="10" fill="black"/>
+      <rect x="10" y="10" width="10" height="10" fill="black"/>
+    </pattern>
+  </defs>
+
+  <rect width="210" height="297" fill="white"/>
+
+  <!-- 裁剪线：110×90 mm，距棋盘四边各 10 mm -->
+  <rect x="50" y="103.5" width="110" height="90"
+        fill="none" stroke="#aaaaaa" stroke-width="0.15"
+        stroke-dasharray="2 2"/>
+
+  <!-- 棋盘：9×7 个方格，每格 10 mm -->
+  <rect x="60" y="113.5" width="90" height="70"
+        fill="url(#checker)"/>
+
+  <!-- 校验尺：位于裁剪区域以外 -->
+  <g fill="none" stroke="black" stroke-width="0.2">
+    <path d="M80 213.5 H130 M80 211.5 V215.5 M130 211.5 V215.5"/>
+  </g>
+  <text x="105" y="221" text-anchor="middle"
+        font-family="Arial, sans-serif" font-size="3">50 mm</text>
+</svg>
