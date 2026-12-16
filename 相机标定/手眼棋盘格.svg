@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="420mm" height="297mm" viewBox="0 0 420 297">
+  <title>30 mm checkerboard — 11×8 inner corners</title>
+  <defs>
+    <pattern id="checker" x="30" y="13.5"
+             width="60" height="60" patternUnits="userSpaceOnUse">
+      <rect width="60" height="60" fill="white"/>
+      <rect width="30" height="30" fill="black"/>
+      <rect x="30" y="30" width="30" height="30" fill="black"/>
+    </pattern>
+  </defs>
+  <rect width="420" height="297" fill="white"/>
+  <!-- 12×9 squares, 30 mm each, total pattern size 360×270 mm. Print at 100% on A3 landscape. -->
+  <rect x="30" y="13.5" width="360" height="270" fill="url(#checker)"/>
+</svg>

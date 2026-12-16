@@ -6,6 +6,6 @@
   ],
   "square_size_mm": 10.0,
   "confirmed": true,
-  "max_reprojection_error_px": 2.0,
+  "max_reprojection_error_px": 0.5,
   "note": "原20 mm棋盘按50%缩印；横向8、纵向6内角点，每格10 mm。棋盘与钢珠区域在同一张白色纸面上。"
 }

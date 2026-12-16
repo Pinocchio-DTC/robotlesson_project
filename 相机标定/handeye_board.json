@@ -1,0 +1,11 @@
+{
+  "board_type": "chessboard",
+  "inner_corners": [
+    11,
+    8
+  ],
+  "square_size_mm": 30.0,
+  "confirmed": true,
+  "max_reprojection_error_px": 2.0,
+  "note": "手眼标定与同批次验证使用固定大板，12×9 格、11×8 内角点，每格 30 mm。"
+}

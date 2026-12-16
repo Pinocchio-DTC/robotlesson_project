@@ -6,15 +6,13 @@ import os
 import threading
 import time
 from statistics import median
-import traceback
 from pathlib import Path
 
 import cv2
 import numpy as np
-import torch
-from ultralytics import YOLO
 
 from ball_tracking import TemporalBallTracker
+from jaka_coordinates import JakaLoginError
 
 ROOT = Path(__file__).resolve().parent
 WINDOW = "USB Camera - Steel Ball Detection"
@@ -84,15 +82,82 @@ class ChessboardPose:
         if float(self.config.get("square_size_mm", 0)) <= 0:
             raise ValueError("measurement_board.json square_size_mm must be positive")
         self.calibration = calibration
-        scale = calibration["data"]["image_width"] / 640
-        self.max_reprojection_error_px = float(self.config.get("max_reprojection_error_px", 2.0)) * scale
+        self.max_reprojection_error_px = float(self.config.get("max_reprojection_error_px", 0.5))
         self.interval_s = interval_s
         self.lock = threading.Lock()
         self.stop = threading.Event()
         self.result = {"valid": False, "reason": "等待棋盘格"}
         self.sequence = -1
-        self.thread = threading.Thread(target=self._run, daemon=True)
-        self.thread.start()
+        cols, rows = self.config["inner_corners"]
+        square = float(self.config["square_size_mm"])
+        object_points = np.zeros((cols * rows, 3), dtype=np.float32)
+        object_points[:, :2] = np.mgrid[0:cols, 0:rows].T.reshape(-1, 2) * square
+        self.object_points = object_points
+        self.flags = cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE
+        self.thread = None
+        if interval_s is not None:
+            self.thread = threading.Thread(target=self._run, daemon=True)
+            self.thread.start()
+
+    def estimate(self, frame, sequence):
+        # Synchronous mode pairs the board and steel balls from this exact frame.
+        cols, rows = self.config["inner_corners"]
+        square = float(self.config["square_size_mm"])
+        object_points, flags = self.object_points, self.flags
+        try:
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            found, corners = cv2.findChessboardCorners(gray, (cols, rows), flags)
+            if not found:
+                result = {"valid": False, "reason": "未检测到完整棋盘格", "sequence": sequence}
+            else:
+                corners = cv2.cornerSubPix(
+                    gray, corners, (5, 5), (-1, -1),
+                    (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_MAX_ITER, 20, 0.03),
+                )
+                ok, rvec, tvec = cv2.solvePnP(
+                    object_points, corners, self.calibration["matrix"],
+                    np.zeros(5, dtype=np.float64), flags=cv2.SOLVEPNP_ITERATIVE,
+                )
+                if not ok:
+                    result = {"valid": False, "reason": "棋盘位姿解算失败", "sequence": sequence}
+                else:
+                    projected, _ = cv2.projectPoints(
+                        object_points, rvec, tvec, self.calibration["matrix"],
+                        np.zeros(5, dtype=np.float64),
+                    )
+                    reproj = float(np.sqrt(np.mean(np.sum((projected.reshape(-1, 2) - corners.reshape(-1, 2)) ** 2, axis=1))))
+                    rotation, _ = cv2.Rodrigues(rvec)
+                    normal = rotation[:, 2].astype(np.float64)
+                    offset = float(normal @ tvec.reshape(3))
+                    if offset < 0:
+                        normal = -normal
+                        offset = -offset
+                    outer_points = np.array(
+                        [[-1, -1, 0], [cols, -1, 0],
+                         [cols, rows, 0], [-1, rows, 0]],
+                        dtype=np.float32,
+                    ) * square
+                    board_polygon, _ = cv2.projectPoints(
+                        outer_points, rvec, tvec, self.calibration["matrix"],
+                        np.zeros(5, dtype=np.float64),
+                    )
+                    valid = reproj <= self.max_reprojection_error_px
+                    result = {
+                        "valid": valid,
+                        "reason": "ok" if valid else "棋盘重投影误差过大",
+                        "sequence": sequence,
+                        "rvec": rvec.reshape(3).tolist(),
+                        "tvec_mm": tvec.reshape(3).tolist(),
+                        "normal_camera": normal.tolist(),
+                        "plane_distance_mm": offset,
+                        "reprojection_error_px": reproj,
+                        "board_polygon_px": board_polygon.reshape(-1, 2).tolist(),
+                        "corners": corners.reshape(-1, 2).tolist(),
+                    }
+        except cv2.error as exc:
+            result = {"valid": False, "reason": f"棋盘检测异常: {exc}", "sequence": sequence}
+        result["metric_enabled"] = bool(self.config.get("confirmed", False))
+        return result
 
     def submit(self, frame, sequence):
         with self.lock:
@@ -104,77 +169,21 @@ class ChessboardPose:
             return self.result.copy()
 
     def _run(self):
-        cols, rows = self.config["inner_corners"]
-        square = float(self.config["square_size_mm"])
-        object_points = np.zeros((cols * rows, 3), dtype=np.float32)
-        object_points[:, :2] = np.mgrid[0:cols, 0:rows].T.reshape(-1, 2) * square
-        flags = cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE
         while not self.stop.is_set():
             with self.lock:
                 frame = getattr(self, "frame", None)
                 sequence = self.sequence
                 self.frame = None
             if frame is not None:
-                try:
-                    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                    found, corners = cv2.findChessboardCorners(gray, (cols, rows), flags)
-                    if not found:
-                        result = {"valid": False, "reason": "未检测到完整棋盘格", "sequence": sequence}
-                    else:
-                        corners = cv2.cornerSubPix(
-                            gray, corners, (5, 5), (-1, -1),
-                            (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_MAX_ITER, 20, 0.03),
-                        )
-                        ok, rvec, tvec = cv2.solvePnP(
-                            object_points, corners, self.calibration["matrix"],
-                            np.zeros(5, dtype=np.float64), flags=cv2.SOLVEPNP_ITERATIVE,
-                        )
-                        if not ok:
-                            result = {"valid": False, "reason": "棋盘位姿解算失败", "sequence": sequence}
-                        else:
-                            projected, _ = cv2.projectPoints(
-                                object_points, rvec, tvec, self.calibration["matrix"],
-                                np.zeros(5, dtype=np.float64),
-                            )
-                            reproj = float(np.sqrt(np.mean(np.sum((projected.reshape(-1, 2) - corners.reshape(-1, 2)) ** 2, axis=1))))
-                            rotation, _ = cv2.Rodrigues(rvec)
-                            normal = rotation[:, 2].astype(np.float64)
-                            offset = float(normal @ tvec.reshape(3))
-                            if offset < 0:
-                                normal = -normal
-                                offset = -offset
-                            outer_points = np.array(
-                                [[-1, -1, 0], [cols, -1, 0],
-                                 [cols, rows, 0], [-1, rows, 0]],
-                                dtype=np.float32,
-                            ) * square
-                            board_polygon, _ = cv2.projectPoints(
-                                outer_points, rvec, tvec, self.calibration["matrix"],
-                                np.zeros(5, dtype=np.float64),
-                            )
-                            valid = reproj < self.max_reprojection_error_px
-                            result = {
-                                "valid": valid,
-                                "reason": "ok" if valid else "棋盘重投影误差过大",
-                                "sequence": sequence,
-                                "rvec": rvec.reshape(3).tolist(),
-                                "tvec_mm": tvec.reshape(3).tolist(),
-                                "normal_camera": normal.tolist(),
-                                "plane_distance_mm": offset,
-                                "reprojection_error_px": reproj,
-                                "board_polygon_px": board_polygon.reshape(-1, 2).tolist(),
-                                "corners": corners.reshape(-1, 2).tolist(),
-                            }
-                except cv2.error as exc:
-                    result = {"valid": False, "reason": f"棋盘检测异常: {exc}", "sequence": sequence}
-                result["metric_enabled"] = bool(self.config.get("confirmed", False))
+                result = self.estimate(frame, sequence)
                 with self.lock:
                     self.result = result
             self.stop.wait(self.interval_s)
 
     def close(self):
         self.stop.set()
-        self.thread.join(timeout=2)
+        if self.thread is not None:
+            self.thread.join(timeout=2)
 
 
 def write_status(path, status):
@@ -362,7 +371,8 @@ def fit_ball_circle(crop, center, box_width, box_height):
 
 
 
-def segment_ball(frame, box, *, search_box=None, blur_radius=0, preview_images=None):
+def segment_ball(frame, box, *, search_box=None, blur_radius=0, preview_images=None,
+                 dark_background=False):
     """Measure a circular sphere rim, rejecting soft shadow extensions."""
     x1, y1, x2, y2 = ball_roi_bounds(box, frame.shape)
     full_mask = np.zeros(frame.shape[:2], dtype=np.uint8)
@@ -375,7 +385,8 @@ def segment_ball(frame, box, *, search_box=None, blur_radius=0, preview_images=N
         preview_images["roi"] = prepared
         preview_images["mask"] = full_mask[top:bottom, left:right]
     center = ((x1 + x2 - 1) / 2 - left, (y1 + y2 - 1) / 2 - top)
-    fit = fit_ball_circle(prepared, center, x2 - x1, y2 - y1)
+    fit_input = cv2.bitwise_not(prepared) if dark_background else prepared
+    fit = fit_ball_circle(fit_input, center, x2 - x1, y2 - y1)
     if fit is None:
         return full_mask
     cx, cy, radius, support = fit
@@ -708,13 +719,20 @@ def draw_ball_measurement(view, measurement):
             coordinates = f"X={x:+.2f}  Y={y:+.2f}  Z={z:.2f} mm"
     label = f"Ball {identity} {size_label} {source}  D={diameter}"
     font, scale = cv2.FONT_HERSHEY_SIMPLEX, 0.55
-    text_width = max(cv2.getTextSize(line, font, scale, 1)[0][0] for line in (label, coordinates))
-    left, top = 12, 114 + (row_index - 1) * 54
-    if top + 28 >= view.shape[0]:
+    lines = [label, coordinates]
+    if "center_base_mm" in measurement:
+        lines[1] = "Cam   " + coordinates
+        base = measurement.get("center_base_display_mm", measurement["center_base_mm"])
+        lines.append("Base  --" if base is None else
+                     f"Base  X={base[0]:+.1f}  Y={base[1]:+.1f}  Z={base[2]:+.1f} mm")
+    text_width = max(cv2.getTextSize(line, font, scale, 1)[0][0] for line in lines)
+    left, top = 12, 114 + (row_index - 1) * (22 * len(lines) + 10)
+    bottom = top + 22 * (len(lines) - 1) + 6
+    if bottom >= view.shape[0]:
         return
-    cv2.rectangle(view, (left - 2, top - 17), (left + text_width + 2, top + 28), (25, 25, 25), -1)
-    for line, baseline in ((label, top), (coordinates, top + 22)):
-        cv2.putText(view, line, (left, baseline), font, scale, color, 1, cv2.LINE_AA)
+    cv2.rectangle(view, (left - 2, top - 17), (left + text_width + 2, bottom), (25, 25, 25), -1)
+    for i, line in enumerate(lines):
+        cv2.putText(view, line, (left, top + 22 * i), font, scale, color, 1, cv2.LINE_AA)
 
 
 def ball_boxes_are_duplicates(box, other):
@@ -814,7 +832,7 @@ def minimum_ball_box_size_px(box, board_pose, camera_matrix, diameter_mm):
     return 0.68 * focal * diameter_mm * normal_dot_ray / normal_distance
 
 
-def white_background_fraction(frame, box):
+def background_fraction(frame, box, *, dark):
     x1, y1, x2, y2 = map(int, map(round, box))
     padding = max(5, int(round(max(x2 - x1, y2 - y1) * 0.8)))
     left, top = max(0, x1 - padding), max(0, y1 - padding)
@@ -829,8 +847,15 @@ def white_background_fraction(frame, box):
     ring = ~inside_box
     if not np.any(ring):
         return 0.0
-    white = (hsv[:, :, 2] >= 135) & (hsv[:, :, 1] <= 100)
-    return float(np.count_nonzero(white & ring) / np.count_nonzero(ring))
+    intensity = hsv[:, :, 2]
+    background = intensity <= 100 if dark else (intensity >= 135) & (hsv[:, :, 1] <= 100)
+    return float(np.count_nonzero(background & ring) / np.count_nonzero(ring))
+
+
+def is_dark_work_area(image):
+    # The user-selected region may include a little white paper at the edge.
+    samples = image[::4, ::4]
+    return float(np.median(samples.max(axis=2))) <= 95
 
 
 def has_steel_highlight(frame, box, min_contrast=30.0, min_highlight_fraction=0.04):
@@ -848,7 +873,8 @@ def has_steel_highlight(frame, box, min_contrast=30.0, min_highlight_fraction=0.
 
 
 def detection_is_in_work_area(box, frame, work_area, board_pose,
-                              min_size=10.0, max_size=60.0, min_white_fraction=0.60):
+                              min_size=10.0, max_size=60.0, min_background_fraction=0.60,
+                              *, dark_background=False):
     x1, y1, x2, y2 = map(float, box)
     area_x1, area_y1, area_x2, area_y2 = work_area
     if x1 < area_x1 or y1 < area_y1 or x2 > area_x2 or y2 > area_y2:
@@ -864,8 +890,43 @@ def detection_is_in_work_area(box, frame, work_area, board_pose,
         np.asarray(polygon, dtype=np.float32), center, False
     ) >= 0:
         return False
-    return (white_background_fraction(frame, box) >= min_white_fraction
+    return (background_fraction(frame, box, dark=dark_background) >= min_background_fraction
             and has_steel_highlight(frame, box))
+
+
+def predict_work_area(model, image, area, imgsz, confidence, device, half):
+    result = model.predict(image, imgsz=imgsz, conf=confidence, iou=0.5,
+                           device=device, half=half, verbose=False)[0]
+    x, y = area[:2]
+    boxes = (result.boxes.xyxy.cpu().numpy() + [x, y, x, y]).tolist()
+    return boxes, result.boxes.conf.cpu().tolist(), result.speed.get('inference')
+
+
+def filter_work_area_boxes(boxes, scores, frame, area, board, matrix,
+                           pixel_scale, max_ball_mm, dark_background):
+    filtered_boxes, filtered_scores = [], []
+    for box, score in zip(boxes, scores):
+        if board.get('valid'):
+            min_size = minimum_ball_box_size_px(box, board, matrix, 3.0 if dark_background else 5.0)
+            max_size = max_ball_box_size_px(box, board, matrix, max_ball_mm)
+        else:
+            min_size = (3.5 if dark_background else 5.0) * pixel_scale
+            max_size = 60.0 * pixel_scale
+        if detection_is_in_work_area(box, frame, area, board, min_size=min_size,
+                                     max_size=max_size, dark_background=dark_background):
+            filtered_boxes.append(box)
+            filtered_scores.append(score)
+    return filtered_boxes, filtered_scores
+
+
+def ball_proposals(tracker, frame, boxes, scores, now, fallback_boxes, fallback_scores):
+    proposals = tracker.proposals(frame, boxes, scores, now)
+    direct_count = len(boxes)
+    fallback = (dict(box=box, score=score, source='yolo_original', track_hint=None)
+                for box, score in zip(fallback_boxes, fallback_scores))
+    yield from proposals[:direct_count]
+    yield from fallback
+    yield from proposals[direct_count:]
 
 
 def make_roi_preview(roi, prepared, mask, box, diameter_px):
@@ -928,18 +989,28 @@ def show_preview_windows(result, original, preview_images):
 
 
 def main():
+    # Hand-eye calibration shares LatestFrame without loading the detection model stack.
+    import torch
+    from ultralytics import YOLO
+
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--handeye", type=Path, help="手眼标定 JSON，指定时只读 JAKA 位姿并显示基座坐标")
+    parser.add_argument("--pick-panel", action="store_true", help="显示钢珠视觉与夹取控制界面")
+    parser.add_argument("--ip", default="10.5.5.100", help="JAKA 控制器地址")
+    parser.add_argument("--sdk", default=os.getenv("JAKA_SDK_DIR"), help="JAKA SDK 的 python3 目录")
     parser.add_argument("--camera", type=int, default=None)
     parser.add_argument("--conf", type=float, default=0.4)
     parser.add_argument("--width", type=int, default=1280, help="USB camera capture width")
     parser.add_argument("--height", type=int, default=960, help="USB camera capture height")
     parser.add_argument("--imgsz", type=int,
-                        help="YOLO inference size for the cropped white work area (default: 768)")
+                        help="YOLO inference size for the cropped work area (default: 768)")
     parser.add_argument("--board-conf", type=float, default=0.005,
                         help="confidence threshold for balls on a confirmed measurement board")
     parser.add_argument("--max-ball-mm", type=float, default=12.0,
                         help="largest nominal ball diameter for the board's box-size filter")
     args = parser.parse_args()
+    if args.pick_panel and not args.handeye:
+        parser.error("--pick-panel 需要 --handeye 提供手眼标定文件")
     if not np.isfinite(args.max_ball_mm) or args.max_ball_mm <= 0:
         parser.error("--max-ball-mm must be a positive finite number")
     runtime = ROOT / "runtime"
@@ -954,6 +1025,8 @@ def main():
     }
     write_status(status_path, status)
     camera = None
+    base_reader = None
+    panel = None
     try:
         from pygrabber.dshow_graph import FilterGraph
 
@@ -982,11 +1055,27 @@ def main():
             imgsz=imgsz, device=device, half=half, verbose=False,
         )
         board_config_path = ROOT / "相机标定" / "measurement_board.json"
-        board_pose = ChessboardPose(board_config_path, calibration)
-        work_area_path = runtime / "work_area.json"
+        board_pose = ChessboardPose(board_config_path, calibration, interval_s=None if args.handeye else 0.2)
+        cols, rows = board_pose.config["inner_corners"]
+        board_spec = f"{cols}x{rows} / {board_pose.config['square_size_mm']:g} mm"
+        if args.handeye:
+            from jaka_coordinates import BaseCoordinates, BaseDisplay, add_base_centers, load_handeye
+            from jaka_handeye import DEFAULT_SDK
+            tool_camera, validation = load_handeye(
+                args.handeye, calibration["data"], devices[camera_index], args.ip)
+            base_reader = BaseCoordinates.connect(args.sdk or DEFAULT_SDK, args.ip, tool_camera)
+            base_display = BaseDisplay()
+            status["handeye"] = {"file": str(args.handeye.resolve()), "validation": validation,
+                                 "frame": "JAKA base", "unit": "mm", "ip": args.ip}
+            print("JAKA 只读模式，独立验证组数", len((validation or {}).get("errors_mm_deg", [])), flush=True)
+        work_area_path = runtime / ("work_area_base.json" if args.handeye else "work_area.json")
         work_area = load_work_area(work_area_path, (width, height))
         work_area_source = "saved" if work_area else None
-        arrange_preview_windows()
+        if args.pick_panel:
+            from jaka_pick_panel import PickPanel
+            panel = PickPanel(base_reader.robot, args.ip)
+        else:
+            arrange_preview_windows()
         status.update({"camera_index": camera_index, "camera_name": devices[camera_index],
                        "model": str(model_path), "classes": model.names,
                        "device": str(device), "half_precision": half,
@@ -1019,26 +1108,47 @@ def main():
         fps = 0.0
         started = last_report
         while True:
+            if panel is not None:
+                panel.pump()
+                if panel.closed:
+                    break
+                if panel.cycle is not None:
+                    base_reader.history.clear()
+                    base_display = BaseDisplay()
+                    # Do not publish old coordinates as live while the arm moves.
+                    if status["state"] != "picking":
+                        status.update(state="picking", base_pose=None, ball_measurements=[], ball_count=0)
+                        write_status(status_path, status)
+                        ball_tracker.reset()
+                        size_classifier.reset()
+                        diameter_tracks = []
+                    time.sleep(.006)
+                    continue
             preview_images = {}
             frame, sequence, updated = camera.get()
             now = time.monotonic()
             if now - updated > 5:
                 raise RuntimeError("USB camera stopped returning frames for 5 seconds")
             if sequence == previous_sequence or frame is None:
-                if cv2.waitKey(1) & 0xFF in (27, ord("q"), ord("Q")):
+                if panel is None and cv2.waitKey(1) & 0xFF in (27, ord("q"), ord("Q")):
                     break
                 time.sleep(0.002)
                 continue
             previous_sequence = sequence
+            if base_reader:
+                base_camera, pose_state, pose_error = base_reader.sample(updated)
             if calibration is not None:
                 frame = cv2.remap(
                     frame, calibration["map_x"], calibration["map_y"],
                     interpolation=cv2.INTER_LINEAR,
                 )
-            if sequence - last_board_submitted_sequence >= 6:
-                board_pose.submit(frame, sequence)
-                last_board_submitted_sequence = sequence
-            current_board_pose = board_pose.get()
+            if base_reader:
+                current_board_pose = board_pose.estimate(frame, sequence)
+            else:
+                if sequence - last_board_submitted_sequence >= 6:
+                    board_pose.submit(frame, sequence)
+                    last_board_submitted_sequence = sequence
+                current_board_pose = board_pose.get()
             if work_area is None:
                 work_area = find_white_work_area(frame, current_board_pose)
                 if work_area is not None:
@@ -1048,48 +1158,40 @@ def main():
                 current_board_pose.get("valid") and current_board_pose.get("metric_enabled")
             )
             detection_conf = args.board_conf if use_board_conf else args.conf
-            result = None
             boxes, scores = [], []
+            fallback_boxes, fallback_scores = [], []
             inference_ms = None
+            dark_background = False
             if work_area is not None:
                 area_x1, area_y1, area_x2, area_y2 = work_area
                 work_image = frame[area_y1:area_y2, area_x1:area_x2]
-                result = model.predict(work_image, imgsz=imgsz, conf=detection_conf, iou=0.5,
-                                       device=device, half=half, verbose=False)[0]
-                boxes = result.boxes.xyxy.cpu().tolist()
-                scores = result.boxes.conf.cpu().tolist()
-                inference_ms = result.speed.get("inference")
-                for box in boxes:
-                    box[0] += area_x1
-                    box[1] += area_y1
-                    box[2] += area_x1
-                    box[3] += area_y1
+                dark_background = work_area_source != "auto-white-paper" and is_dark_work_area(work_image)
+                detection_image = work_image
+                if dark_background:
+                    # Inversion gives the bright rim on a dark surface the polarity used on white paper.
+                    detection_image = cv2.bitwise_not(work_image)
+                    # A valid board gives the size filter a physical scale.
+                    # Keep weaker proposals for the existing rim fit in that case.
+                    detection_conf = args.board_conf if use_board_conf else max(0.025, args.board_conf)
+                boxes, scores, inference_ms = predict_work_area(
+                    model, detection_image, work_area, imgsz, detection_conf, device, half)
+                if dark_background:
+                    # Only add same-frame candidates. The original image can give better
+                    # boxes when the inverted image misses a reflective sphere.
+                    fallback_boxes, fallback_scores, fallback_ms = predict_work_area(
+                        model, work_image, work_area, imgsz, max(0.04, detection_conf), device, half)
+                    if inference_ms is not None and fallback_ms is not None:
+                        inference_ms += fallback_ms
             processed += 1
             now = time.monotonic()
             instantaneous = 1 / max(now - last_frame_time, 1e-6)
             fps = instantaneous if not fps else fps * 0.9 + instantaneous * 0.1
             last_frame_time = now
             if work_area is not None:
-                if current_board_pose.get("valid"):
-                    min_sizes = [minimum_ball_box_size_px(
-                        box, current_board_pose, calibration["matrix"], 5.0,
-                    ) for box in boxes]
-                    max_sizes = [max_ball_box_size_px(
-                        box, current_board_pose, calibration["matrix"], args.max_ball_mm,
-                    ) for box in boxes]
-                else:
-                    min_sizes = [5.0 * pixel_scale] * len(boxes)
-                    max_sizes = [60.0 * pixel_scale] * len(boxes)
-                filtered = [
-                    (box, score) for box, score, min_size, max_size
-                    in zip(boxes, scores, min_sizes, max_sizes)
-                    if detection_is_in_work_area(
-                        box, frame, work_area, current_board_pose,
-                        min_size=min_size, max_size=max_size,
-                    )
-                ]
-                boxes = [item[0] for item in filtered]
-                scores = [item[1] for item in filtered]
+                filters = (frame, work_area, current_board_pose, calibration['matrix'],
+                           pixel_scale, args.max_ball_mm, dark_background)
+                boxes, scores = filter_work_area_boxes(boxes, scores, *filters)
+                fallback_boxes, fallback_scores = filter_work_area_boxes(fallback_boxes, fallback_scores, *filters)
             candidate_count = len(boxes)
             boxes, scores = deduplicate_ball_boxes(boxes, scores)
             before_shadow_filter = len(boxes)
@@ -1098,10 +1200,13 @@ def main():
             )
             shadow_boxes_removed = before_shadow_filter - len(boxes)
             duplicate_count = candidate_count - len(boxes)
-            if cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
+            if panel is not None:
+                padding_percent, blur_radius = panel.padding.get(), panel.blur.get()
+            elif cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
                 break
-            padding_percent = cv2.getTrackbarPos(PADDING_CONTROL, WINDOW)
-            blur_radius = cv2.getTrackbarPos(BLUR_CONTROL, WINDOW)
+            else:
+                padding_percent = cv2.getTrackbarPos(PADDING_CONTROL, WINDOW)
+                blur_radius = cv2.getTrackbarPos(BLUR_CONTROL, WINDOW)
             preprocessing = (padding_percent, blur_radius)
             if preprocessing != previous_preprocessing:
                 diameter_tracks = []
@@ -1114,8 +1219,14 @@ def main():
             object_masks = []
             rim_fit_rejections = 0
             mask_duplicates_removed = 0
-            for candidate in ball_tracker.proposals(frame, boxes, scores, now):
+            for candidate in ball_proposals(ball_tracker, frame, boxes, scores, now,
+                                            fallback_boxes, fallback_scores):
                 box, score = candidate["box"], candidate["score"]
+                if candidate['source'] == 'yolo_original' and any(
+                    box[0] <= m['center_pixel'][0] <= box[2] and box[1] <= m['center_pixel'][1] <= box[3]
+                    for m in measurements
+                ):
+                    continue
                 if candidate["source"] == "local_recovery":
                     if ball_tracker.already_measured(measurements, candidate["track_hint"]):
                         continue
@@ -1124,13 +1235,14 @@ def main():
                     ) if current_board_pose.get("valid") else 60.0 * pixel_scale
                     if work_area is None or not detection_is_in_work_area(
                             box, frame, work_area, current_board_pose,
-                            min_size=5.0 * pixel_scale, max_size=max_size):
+                            min_size=(3.5 if dark_background else 5.0) * pixel_scale,
+                            max_size=max_size, dark_background=dark_background):
                         continue
                 search_box = expand_ball_box(box, frame.shape, padding_percent)
                 object_preview = {} if not measurements else None
                 object_mask = segment_ball(
                     frame, box, search_box=search_box, blur_radius=blur_radius,
-                    preview_images=object_preview,
+                    preview_images=object_preview, dark_background=dark_background,
                 )
                 diameter_px, area_px = measure_ball_diameter(object_mask)
                 if area_px < 3:
@@ -1195,13 +1307,18 @@ def main():
             diameter_tracks = stabilize_ball_diameters(measurements, diameter_tracks)
             size_classifier.update(measurements, diameter_tracks)
             ball_tracker.remember_classes(measurements)
+            if base_reader:
+                add_base_centers(measurements, base_camera, sequence)
+                base_display.update(measurements, base_camera, updated)
+                status["base_pose"] = {"sequence": sequence, "state": pose_state, "error": pose_error,
+                                       "T_base_camera": base_camera.tolist() if base_camera is not None else None}
             overlay = frame.copy()
             overlay[mask > 0] = (0, 180, 255)
             view = cv2.addWeighted(overlay, 0.42, frame, 0.58, 0)
             if work_area is not None:
                 cv2.rectangle(view, work_area[:2], (work_area[2] - 1, work_area[3] - 1),
                               (255, 0, 255), 2)
-            polygon = current_board_pose.get("board_polygon_px")
+            polygon = current_board_pose.get("board_polygon_px") if current_board_pose.get("valid") else None
             if polygon is not None:
                 cv2.polylines(view, [np.asarray(polygon, dtype=np.int32)], True, (255, 120, 0), 2)
             for (box, score, measurement), contours in zip(zip(boxes, scores, measurements), ball_contours):
@@ -1227,19 +1344,65 @@ def main():
                 board_text = "board: OK"
             elif current_board_pose.get("valid"):
                 board_text = "board: CHECK CONFIG"
+            elif current_board_pose.get("reprojection_error_px") is not None:
+                board_text = f"board: REJECT {current_board_pose['reprojection_error_px']:.2f}px"
             else:
                 board_text = "board: --"
-            text = f"{width}x{height} | Balls: {len(boxes)} | D: {diameter_text} | {board_text} | {fps:.1f} FPS"
+            text = f"{width}x{height} | {board_text} ({board_spec}) | {fps:.1f} FPS | Balls: {len(boxes)} | D: {diameter_text}"
             cv2.putText(view, text, (12, 27), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
-            shortcut_text = "W: select white area  R: auto area  C: relearn sizes  S: save  Q: quit"
+            surface = "dark" if dark_background else "light"
+            shortcut_text = (f"Work area: {surface}" if panel is not None else
+                             f"W: select area ({surface})  R: auto white  C: relearn  S: save  Q: quit")
             cv2.putText(view, shortcut_text, (12, 53),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, (220, 220, 220), 1)
             draw_size_class_legend(view, size_classifier)
+            if base_reader:
+                cv2.putText(view, f"JAKA pose: {pose_state}", (925, 79), cv2.FONT_HERSHEY_SIMPLEX,
+                            0.60, (120, 255, 160) if base_camera is not None else (0, 170, 255), 2)
             for measurement in measurements:
                 draw_ball_measurement(view, measurement)
-            show_preview_windows(view, frame, preview_images)
-            key = cv2.waitKey(1) & 0xFF
-            if key in (27, ord("q"), ord("Q")) or cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
+            if panel is None:
+                show_preview_windows(view, frame, preview_images)
+            now = time.monotonic()
+            report_due = now - last_report >= 2
+            if base_reader:
+                status["frame_time_unix"] = time.time() - (now - updated)
+            if base_reader or report_due:
+                status.update({"state": "running", "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+                               "frames": processed, "captured_frames": sequence,
+                               "uptime_seconds": round(now - started, 1), "fps": round(fps, 1),
+                               "frame_size": [frame.shape[1], frame.shape[0]],
+                               "board_pose": {key: value for key, value in current_board_pose.items()
+                                              if key != "corners"},
+                               "preprocessing": {"roi_padding_percent": padding_percent,
+                                                 "gaussian_blur_radius_px": blur_radius},
+                                "work_area_xyxy": list(work_area) if work_area else None,
+                                "work_area_source": work_area_source,
+                               "work_area_background": surface if work_area is not None else None,
+                               "ball_count": len(boxes), "boxes_xyxy": boxes, "scores": scores,
+                               "duplicate_boxes_removed": duplicate_count,
+                                "shadow_boxes_removed": shadow_boxes_removed,
+                                "mask_duplicates_removed": mask_duplicates_removed,
+                                "rim_fit_rejections": rim_fit_rejections,
+                               "diameters_px": diameters,
+                               "diameters_mm": [item["diameter_mm"] for item in measurements],
+                               "ball_measurements": measurements,
+                               "size_classification": size_classifier.status(),
+                               "tracking": ball_tracker.stats,
+                               "measured_ball_count": sum(item["measurement_valid"] for item in measurements),
+                               "mask_pixels": cv2.countNonZero(mask),
+                                "inference_ms": inference_ms})
+                write_status(status_path, status)
+            if panel is not None:
+                panel.show(view, status)
+                panel.prepare_start()
+                panel.start_if_fresh()
+                key = ord("w") if panel.select_requested else -1
+                panel.select_requested = False
+            else:
+                key = cv2.waitKey(1) & 0xFF
+            if panel is None and (key in (27, ord("q"), ord("Q"))
+                                  or cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1):
                 break
             if key in (ord("c"), ord("C")):
                 size_classifier.reset()
@@ -1251,10 +1414,12 @@ def main():
                 cv2.imencode(".jpg", view)[1].tofile(str(filename))
                 cv2.imencode(".png", frame)[1].tofile(str(runtime / (stem + "_raw.png")))
                 cv2.imencode(".png", mask)[1].tofile(str(runtime / (stem + "_mask.png")))
+                if base_reader:
+                    write_status(runtime / (stem + ".json"), status)
             if key in (ord("w"), ord("W")):
-                selected = cv2.selectROI("Select white ball area", frame,
+                selected = cv2.selectROI("Select ball area", frame,
                                          showCrosshair=True, fromCenter=False)
-                cv2.destroyWindow("Select white ball area")
+                cv2.destroyWindow("Select ball area")
                 select_x, select_y, select_width, select_height = map(int, selected)
                 if select_width >= 80 and select_height >= 80:
                     work_area = (select_x, select_y,
@@ -1272,8 +1437,7 @@ def main():
                     work_area_path.unlink()
                 diameter_tracks = []
                 ball_tracker.reset()
-            now = time.monotonic()
-            if now - last_report >= 2:
+            if report_due:
                 for index, (measurement, object_mask) in enumerate(zip(measurements, object_masks), start=1):
                     if not measurement["measurement_valid"]:
                         continue
@@ -1287,30 +1451,6 @@ def main():
                         cv2.imencode(".jpg", preview)[1].tofile(
                             str(runtime / f"latest_ball_{index}_roi.jpg")
                         )
-                status.update({"state": "running", "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
-                               "frames": processed, "captured_frames": sequence,
-                               "uptime_seconds": round(now - started, 1), "fps": round(fps, 1),
-                               "frame_size": [frame.shape[1], frame.shape[0]],
-                               "board_pose": {key: value for key, value in current_board_pose.items()
-                                              if key != "corners"},
-                               "preprocessing": {"roi_padding_percent": padding_percent,
-                                                 "gaussian_blur_radius_px": blur_radius},
-                                "work_area_xyxy": list(work_area) if work_area else None,
-                                "work_area_source": work_area_source,
-                               "ball_count": len(boxes), "boxes_xyxy": boxes, "scores": scores,
-                               "duplicate_boxes_removed": duplicate_count,
-                                "shadow_boxes_removed": shadow_boxes_removed,
-                                "mask_duplicates_removed": mask_duplicates_removed,
-                                "rim_fit_rejections": rim_fit_rejections,
-                               "diameters_px": diameters,
-                               "diameters_mm": [item["diameter_mm"] for item in measurements],
-                               "ball_measurements": measurements,
-                               "size_classification": size_classifier.status(),
-                               "tracking": ball_tracker.stats,
-                               "measured_ball_count": sum(item["measurement_valid"] for item in measurements),
-                               "mask_pixels": cv2.countNonZero(mask),
-                                "inference_ms": inference_ms})
-                write_status(status_path, status)
                 cv2.imencode(".jpg", view)[1].tofile(str(runtime / "latest_detection.jpg"))
                 cv2.imencode(".png", mask)[1].tofile(str(runtime / "latest_mask.png"))
                 print(json.dumps({k: status[k] for k in (
@@ -1321,9 +1461,22 @@ def main():
         status["state"] = "stopped"
     except Exception as exc:
         status.update({"state": "error", "error": str(exc)})
-        traceback.print_exc()
         raise
     finally:
+        if panel is not None:
+            try:
+                panel.shutdown()
+            except (RuntimeError, OSError) as exc:
+                print(exc, flush=True)
+        if base_reader:
+            status["base_pose"] = None
+            for item in status.get("ball_measurements", []):
+                item["center_base_mm"] = None
+                item["center_base_display_mm"] = None
+            try:
+                base_reader.close()
+            except (RuntimeError, OSError) as exc:
+                print(exc, flush=True)
         if camera is not None:
             camera.close()
         if "board_pose" in locals():
@@ -1333,4 +1486,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except JakaLoginError as exc:
+        raise SystemExit(str(exc)) from None

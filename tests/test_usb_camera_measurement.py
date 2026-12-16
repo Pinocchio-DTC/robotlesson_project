@@ -13,6 +13,24 @@ SPEC.loader.exec_module(detector)
 
 
 class SteelBallMeasurementTests(unittest.TestCase):
+    def test_bright_ball_rim_on_dark_work_area(self):
+        y, x = np.indices((100, 100), dtype=np.float32)
+        radius = 9.0
+        alpha = np.clip(radius + 0.5 - np.hypot(x - 50, y - 50), 0, 1)
+        body = 110 + 120 * np.exp(-((x - 48)**2 + (y - 48)**2) / 22)
+        gray = (36 * (1 - alpha) + body * alpha).astype(np.uint8)
+        frame = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+        box = (41, 41, 60, 60)
+        area = (10, 10, 90, 90)
+        self.assertTrue(detector.is_dark_work_area(frame[10:90, 10:90]))
+        self.assertFalse(detector.detection_is_in_work_area(box, frame, area, None))
+        self.assertTrue(detector.detection_is_in_work_area(
+            box, frame, area, None, dark_background=True,
+        ))
+        mask = detector.segment_ball(frame, box, dark_background=True)
+        diameter, _ = detector.measure_ball_diameter(mask)
+        self.assertAlmostEqual(diameter / 2, radius, delta=1.0)
+
     def test_shifted_duplicate_is_removed_without_merging_adjacent_balls(self):
         primary = [417.37, 536.18, 463.39, 580.41]
         duplicate = [435.0, 528.4, 471.5, 568.5]

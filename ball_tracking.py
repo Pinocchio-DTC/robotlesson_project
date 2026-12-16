@@ -91,8 +91,9 @@ class TemporalBallTracker:
         output = []
         for index, (measurement, mask, outline) in enumerate(zip(measurements, masks, contours)):
             identity = assignments.get(index)
+            recovered = measurement["detection_source"] == "local_recovery"
             if identity is None:
-                if measurement["detection_source"] != "yolo":
+                if recovered:
                     continue
                 identity = self.next_id
                 self.next_id += 1
@@ -111,12 +112,11 @@ class TemporalBallTracker:
             track["display_box"] = old_box * (1 - alpha) + target_box * alpha
             track["hits"] += 1
             track["confirmed"] = track["confirmed"] or track["hits"] >= self.MIN_HITS
-            if measurement["detection_source"] == "yolo":
+            if not recovered:
                 track["last_yolo"] = now
             x1, y1, x2, y2 = map(int, target_box)
             track.update(center=center, last_seen=now, missed=0,
                          template=gray[y1:y2, x1:x2].copy(), template_box=(x1, y1, x2, y2))
-            recovered = measurement["detection_source"] == "local_recovery"
             measurement.update(
                 track_id=identity, tracking_state="recovered" if recovered else "detected",
                 measurement_valid=True, detector_observed=not recovered,
