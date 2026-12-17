@@ -496,6 +496,20 @@ class RelativeBallSizeClassifier:
             return tuple(reversed(tuple(SORT_SIZES)[:len(self.centers or [])]))
         return SIZE_CLASSES
 
+    def restore_groups(self, record, ip):
+        if not self.sorting or not isinstance(record, dict) or record.get('ip') != ip:
+            raise ValueError('请检查上批记录与当前控制器是否匹配。')
+        centers = record.get('centers_mm')
+        if not isinstance(centers, dict) or not centers or set(centers) != set(tuple(SORT_SIZES)[:len(centers)]):
+            raise ValueError('上批尺寸分组缺失或放置位无效。')
+        ordered = [centers[key] for key in reversed(tuple(SORT_SIZES)[:len(centers)])]
+        if (any(not isinstance(value, (int, float)) or not 0 < value <= self.max_ball_mm for value in ordered)
+                or any(left >= right for left, right in zip(ordered, ordered[1:]))):
+            raise ValueError('上批直径中心无效。')
+        self.reset()
+        self.centers = ordered
+        self.sorting_state = 'ready'
+
     @staticmethod
     def _sorting_centers(tracks):
         ordered = sorted(tracks, key=lambda track: track['estimate'])
@@ -1134,7 +1148,7 @@ def main():
         work_area = load_work_area(work_area_path, (width, height))
         work_area_source = "saved" if work_area else None
         if args.pick_panel:
-            from jaka_pick_panel import PickPanel
+            from jaka_pick_panel import LAST_GROUPS, PickPanel
             panel = PickPanel(base_reader.robot, args.ip)
         else:
             arrange_preview_windows()
@@ -1174,6 +1188,17 @@ def main():
                 panel.pump()
                 if panel.closed:
                     break
+                if panel.restore_requested:
+                    panel.restore_requested = False
+                    try:
+                        record = json.loads(LAST_GROUPS.read_text(encoding='utf-8'))
+                        size_classifier.restore_groups(record, args.ip)
+                        panel.keep_failed_groups = True
+                        diameter_tracks = []
+                        ball_tracker.reset()
+                        panel.state.set('已恢复上批分组，等待新画面。请核对放置位后重新锁定。')
+                    except (OSError, ValueError) as exc:
+                        panel.state.set(f'无法恢复分组。{exc}')
                 if panel.regroup_requested:
                     size_classifier.reset()
                     diameter_tracks = []
