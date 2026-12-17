@@ -75,10 +75,8 @@ class Jog:
             self.pose = [439.32, 90.45, 189.27, math.pi, 0., 2.988]
         else:
             ready(robot)
+            # The jog changes base-frame XYZ while retaining the starting orientation.
             self.reference, self.pose = read_pose(robot)
-            tilt = math.degrees(math.acos(np.clip(-self.reference[2, 2], -1, 1)))
-            if tilt > .2:
-                raise RuntimeError(f"工具轴偏离基座负 Z 方向 {tilt:.2f}°，请先调平。")
 
     def change_speed(self, direction):
         self.speed = max(MIN_SPEED_MM_S, self.speed + direction)

@@ -13,6 +13,7 @@ import numpy as np
 
 from ball_tracking import TemporalBallTracker
 from jaka_coordinates import JakaLoginError
+from sorting_sizes import SORT_SIZES
 
 ROOT = Path(__file__).resolve().parent
 WINDOW = "USB Camera - Steel Ball Detection"
@@ -463,7 +464,7 @@ SIZE_PENDING_COLOR = (190, 190, 190)
 
 
 class RelativeBallSizeClassifier:
-    """Learn three separated physical sizes, then keep their meaning for this batch."""
+    """Learn separated diameters from stabilized measurements."""
 
     MIN_TRACK_SAMPLES = 5
     LEARNING_FRAMES = 12
@@ -472,20 +473,71 @@ class RelativeBallSizeClassifier:
     MAX_MISSED_FRAMES = 3
     LEARNING_WINDOW_FRAMES = 60
 
-    def __init__(self, max_ball_mm=12.0):
+    def __init__(self, max_ball_mm=12.0, *, sorting=False):
         if not np.isfinite(max_ball_mm) or max_ball_mm <= 0:
             raise ValueError("max_ball_mm must be positive and finite")
         self.max_ball_mm = float(max_ball_mm)
+        self.sorting = sorting
         self.generation = 0
         self.reset()
 
-    def reset(self):
-        self.centers = None
+    def reset(self, *, keep_centers=False):
+        if not keep_centers:
+            self.centers = None
         self.candidates = []
         self.observations = []
         self.recent_tracks = []
         self.frame = 0
         self.generation += 1
+        self.sorting_state = 'learning'
+
+    def class_keys(self):
+        if self.sorting:
+            return tuple(reversed(tuple(SORT_SIZES)[:len(self.centers or [])]))
+        return SIZE_CLASSES
+
+    @staticmethod
+    def _sorting_centers(tracks):
+        ordered = sorted(tracks, key=lambda track: track['estimate'])
+        groups = [[ordered[0]]]
+        for left, right in zip(ordered, ordered[1:]):
+            gap = right['estimate'] - left['estimate']
+            noise = max(left['noise'], right['noise'])
+            if gap > max(.35, 4 * noise):
+                groups.append([])
+            groups[-1].append(right)
+        return [float(median(t['estimate'] for t in group)) for group in groups]
+
+    def _learn_sorting(self, active, frame_count):
+        if (not active or len(active) != frame_count
+                or any(len(t['samples']) < self.MIN_TRACK_SAMPLES
+                       or not 0 < t['estimate'] <= self.max_ball_mm for t in active)):
+            self.candidates = []
+            self.sorting_state = 'learning'
+            return
+        sizes = self._sorting_centers(active)
+        if len(sizes) > len(SORT_SIZES):
+            self.candidates = []
+            self.sorting_state = 'too_many_sizes'
+            return
+        # Match the population and approximate centers across consecutive frames.
+        candidate = (frame_count, sizes)
+        if self.candidates:
+            count, reference = self.candidates[0]
+            if (count != frame_count or len(reference) != len(sizes)
+                    or any(abs(a - b) > .15 for a, b in zip(reference, sizes))):
+                self.candidates = []
+        self.candidates.append(candidate)
+        self.candidates = self.candidates[-self.LEARNING_FRAMES:]
+        self.sorting_state = 'learning'
+        if len(self.candidates) < self.LEARNING_FRAMES:
+            return
+        centers = [float(median(values)) for values in zip(*(entry[1] for entry in self.candidates))]
+        if (self.centers is None or len(centers) != len(self.centers)
+                or any(abs(a - b) > .15 for a, b in zip(centers, self.centers))):
+            self.centers = centers
+            self.generation += 1
+        self.sorting_state = 'ready'
 
     def _three_centers(self, tracks):
         stable = sorted(
@@ -549,24 +601,23 @@ class RelativeBallSizeClassifier:
         if not 0 < estimate <= self.max_ball_mm:
             reason = "outside_physical_range"
         elif len(track["samples"]) >= 3:
-            # Three relative classes have two decision boundaries. The smallest
-            # and largest classes extend to the configured physical limits.
+            keys = self.class_keys()
             boundaries = [(a + b) / 2 for a, b in zip(self.centers, self.centers[1:])]
             index = sum(estimate >= boundary for boundary in boundaries)
             previous = track["size_class"]
             if previous is not None:
-                old_index = SIZE_CLASSES.index(previous)
+                old_index = keys.index(previous)
                 lower = 0.0
                 if old_index > 0:
                     lower = (boundaries[old_index - 1]
                              - 0.05 * (self.centers[old_index] - self.centers[old_index - 1]))
                 upper = self.max_ball_mm
-                if old_index < 2:
+                if old_index < len(keys) - 1:
                     upper = (boundaries[old_index]
                              + 0.05 * (self.centers[old_index + 1] - self.centers[old_index]))
                 if lower < estimate <= upper:
                     index = old_index
-            candidate = SIZE_CLASSES[index]
+            candidate = keys[index]
             reason = "confirming_class"
         if candidate == track["size_class"]:
             track["pending_class"], track["pending_class_frames"] = None, 0
@@ -579,7 +630,7 @@ class RelativeBallSizeClassifier:
             track["pending_class"], track["pending_class_frames"] = None, 0
         track["size_pending_reason"] = reason if track["size_class"] is None else None
 
-    def update(self, measurements, tracks):
+    def update(self, measurements, tracks, *, freeze_groups=False):
         # Diameter tracks follow the valid metric measurements in the same order.
         valid = []
         for measurement in measurements:
@@ -617,22 +668,33 @@ class RelativeBallSizeClassifier:
             track["noise"] = max(0.02, 1.4826 * median(
                 [abs(value - track["estimate"]) for value in track["samples"]],
             ))
-        if self.centers is None:
+        if self.sorting:
+            if freeze_groups:
+                self.sorting_state = 'ready' if self.centers is not None else 'learning'
+            else:
+                self._learn_sorting(active, len(measurements))
+        elif self.centers is None:
             self._learn(active)
         for measurement, track in zip(valid, active):
             self._assign(track)
             size_class = track["size_class"]
+            label, color = SIZE_LABELS.get(size_class, 'Pending'), SIZE_COLORS.get(size_class, SIZE_PENDING_COLOR)
+            if self.sorting:
+                if self.sorting_state == 'ready' and size_class in SORT_SIZES:
+                    _, label, color = SORT_SIZES[size_class]
+                else:
+                    size_class, label, color = None, 'Pending', SIZE_PENDING_COLOR
             measurement.update(
                 diameter_mm_smoothed=round(track["estimate"], 4),
-                size_class=size_class, size_label=SIZE_LABELS.get(size_class, "Pending"),
+                size_class=size_class, size_label=label,
                 size_pending_reason=track["size_pending_reason"],
-                size_color_bgr=list(SIZE_COLORS.get(size_class, SIZE_PENDING_COLOR)),
+                size_color_bgr=list(color),
             )
 
     def status(self):
         return {
-            "state": "ready" if self.centers is not None else "learning",
-            "centers_mm": dict(zip(SIZE_CLASSES, self.centers)) if self.centers is not None else {},
+            "state": self.sorting_state if self.sorting else ("ready" if self.centers is not None else "learning"),
+            "centers_mm": dict(zip(self.class_keys(), self.centers or [])),
             "stable_frames": len(self.candidates),
             "required_stable_frames": self.LEARNING_FRAMES,
             "minimum_track_samples": self.MIN_TRACK_SAMPLES,
@@ -1098,7 +1160,7 @@ def main():
         print(json.dumps(status, ensure_ascii=False), flush=True)
         previous_sequence = -1
         diameter_tracks = []
-        size_classifier = RelativeBallSizeClassifier(max_ball_mm=args.max_ball_mm)
+        size_classifier = RelativeBallSizeClassifier(max_ball_mm=args.max_ball_mm, sorting=args.pick_panel)
         ball_tracker = TemporalBallTracker()
         previous_preprocessing = None
         last_board_submitted_sequence = -6
@@ -1112,6 +1174,11 @@ def main():
                 panel.pump()
                 if panel.closed:
                     break
+                if panel.regroup_requested:
+                    size_classifier.reset()
+                    diameter_tracks = []
+                    ball_tracker.reset()
+                    panel.regroup_requested = False
                 if panel.cycle is not None:
                     base_reader.history.clear()
                     base_display = BaseDisplay()
@@ -1120,7 +1187,7 @@ def main():
                         status.update(state="picking", base_pose=None, ball_measurements=[], ball_count=0)
                         write_status(status_path, status)
                         ball_tracker.reset()
-                        size_classifier.reset()
+                        size_classifier.reset(keep_centers=panel.freeze_sort_groups)
                         diameter_tracks = []
                     time.sleep(.006)
                     continue
@@ -1210,7 +1277,7 @@ def main():
             preprocessing = (padding_percent, blur_radius)
             if preprocessing != previous_preprocessing:
                 diameter_tracks = []
-                size_classifier.reset()
+                size_classifier.reset(keep_centers=panel is not None and panel.freeze_sort_groups)
                 ball_tracker.reset()
                 previous_preprocessing = preprocessing
             mask = np.zeros(frame.shape[:2], dtype="uint8")
@@ -1305,7 +1372,8 @@ def main():
             for object_mask in object_masks:
                 cv2.bitwise_or(mask, object_mask, dst=mask)
             diameter_tracks = stabilize_ball_diameters(measurements, diameter_tracks)
-            size_classifier.update(measurements, diameter_tracks)
+            size_classifier.update(measurements, diameter_tracks,
+                                   freeze_groups=panel is not None and panel.freeze_sort_groups)
             ball_tracker.remember_classes(measurements)
             if base_reader:
                 add_base_centers(measurements, base_camera, sequence)
@@ -1328,40 +1396,39 @@ def main():
                 cv2.drawContours(view, contours, -1, color, 1)
                 cv2.rectangle(view, (x1, y1), (x2 - 1, y2 - 1), color, 2)
                 cv2.putText(view, f"#{measurement['track_id']} {measurement['size_label']}{state_label}",
-                            (max(0, x1), max(108, y1 - 6)),
+                            (max(0, x1), max(14 if panel is not None else 108, y1 - 6)),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 1, cv2.LINE_AA)
                 cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
                 cv2.drawMarker(view, (cx, cy), (0, 255, 255), cv2.MARKER_CROSS, 12, 1)
-            cv2.rectangle(view, (0, 0), (view.shape[1], 91), (25, 25, 25), -1)
-            diameters = [item["diameter_px"] for item in measurements]
-            diameter_text = ", ".join(
-                "--" if not item["measurement_valid"] else
-                f"{item['diameter_mm']}mm" if item["diameter_mm"] is not None
-                else f"{item['diameter_px']:.1f}px"
-                for item in measurements
-            ) or "--"
-            if current_board_pose.get("valid") and current_board_pose.get("metric_enabled"):
-                board_text = "board: OK"
-            elif current_board_pose.get("valid"):
-                board_text = "board: CHECK CONFIG"
-            elif current_board_pose.get("reprojection_error_px") is not None:
-                board_text = f"board: REJECT {current_board_pose['reprojection_error_px']:.2f}px"
-            else:
-                board_text = "board: --"
-            text = f"{width}x{height} | {board_text} ({board_spec}) | {fps:.1f} FPS | Balls: {len(boxes)} | D: {diameter_text}"
-            cv2.putText(view, text, (12, 27), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
             surface = "dark" if dark_background else "light"
-            shortcut_text = (f"Work area: {surface}" if panel is not None else
-                             f"W: select area ({surface})  R: auto white  C: relearn  S: save  Q: quit")
-            cv2.putText(view, shortcut_text, (12, 53),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (220, 220, 220), 1)
-            draw_size_class_legend(view, size_classifier)
-            if base_reader:
-                cv2.putText(view, f"JAKA pose: {pose_state}", (925, 79), cv2.FONT_HERSHEY_SIMPLEX,
-                            0.60, (120, 255, 160) if base_camera is not None else (0, 170, 255), 2)
-            for measurement in measurements:
-                draw_ball_measurement(view, measurement)
+            diameters = [item["diameter_px"] for item in measurements]
             if panel is None:
+                cv2.rectangle(view, (0, 0), (view.shape[1], 91), (25, 25, 25), -1)
+                diameter_text = ", ".join(
+                    "--" if not item["measurement_valid"] else
+                    f"{item['diameter_mm']}mm" if item["diameter_mm"] is not None
+                    else f"{item['diameter_px']:.1f}px"
+                    for item in measurements
+                ) or "--"
+                if current_board_pose.get("valid") and current_board_pose.get("metric_enabled"):
+                    board_text = "board: OK"
+                elif current_board_pose.get("valid"):
+                    board_text = "board: CHECK CONFIG"
+                elif current_board_pose.get("reprojection_error_px") is not None:
+                    board_text = f"board: REJECT {current_board_pose['reprojection_error_px']:.2f}px"
+                else:
+                    board_text = "board: --"
+                text = f"{width}x{height} | {board_text} ({board_spec}) | {fps:.1f} FPS | Balls: {len(boxes)} | D: {diameter_text}"
+                cv2.putText(view, text, (12, 27), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+                shortcut_text = f"W: select area ({surface})  R: auto white  C: relearn  S: save  Q: quit"
+                cv2.putText(view, shortcut_text, (12, 53),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (220, 220, 220), 1)
+                draw_size_class_legend(view, size_classifier)
+                if base_reader:
+                    cv2.putText(view, f"JAKA pose: {pose_state}", (925, 79), cv2.FONT_HERSHEY_SIMPLEX,
+                                0.60, (120, 255, 160) if base_camera is not None else (0, 170, 255), 2)
+                for measurement in measurements:
+                    draw_ball_measurement(view, measurement)
                 show_preview_windows(view, frame, preview_images)
             now = time.monotonic()
             report_due = now - last_report >= 2
@@ -1397,6 +1464,7 @@ def main():
                 panel.show(view, status)
                 panel.prepare_start()
                 panel.start_if_fresh()
+                panel.rescan_after_placement()
                 key = ord("w") if panel.select_requested else -1
                 panel.select_requested = False
             else:
@@ -1428,6 +1496,8 @@ def main():
                     save_work_area(work_area_path, work_area, (width, height), work_area_source)
                     diameter_tracks = []
                     ball_tracker.reset()
+                    if panel is not None:
+                        size_classifier.reset(keep_centers=panel.freeze_sort_groups)
             if key in (ord("r"), ord("R")):
                 work_area = find_white_work_area(frame, current_board_pose)
                 work_area_source = "auto-white-paper" if work_area else None

@@ -4,20 +4,24 @@ import time
 from dataclasses import dataclass
 
 import numpy as np
+import cv2
 import serial
 from serial.tools import list_ports
 
-from handeye import difference
+from handeye import difference, transform
 from jaka_handeye import ROOT, checked, read_pose
 from jaka_teach import validate_point
 from jaka_z_jog import ready, require_state
+from sorting_sizes import SORT_SIZES
 
 DEFAULT_TRAVEL_SPEED = 7.0
 DEFAULT_APPROACH_SPEED = 5.0
 APPROACH_MM = 20.0
 LIFT_MM = 70.0
+GRASP_X_OFFSET_MM = -2.0  # Base X; negative is the jog panel's S direction.
+TAUGHT_POSE_ANGLE_DEG = .5
 PLACE_POSES = ROOT / 'runtime' / 'jaka_place_poses.json'
-SIZE_NAMES = {'small': '小号', 'medium': '中号', 'large': '大号'}
+SIZE_NAMES = {key: entry[0] for key, entry in SORT_SIZES.items()}
 SERVO_WAIT = 1.0
 FRAME_AGE_S = 1.0
 
@@ -48,7 +52,7 @@ def send_servo(connection, angle):
         raise RuntimeError('夹爪串口只写入了部分指令。')
 
 
-def frame_targets(status, now=None):
+def frame_targets(status, now=None, *, allow_empty=False):
     now = time.time() if now is None else now
     stamp = float(status.get('frame_time_unix', 0))
     sequence = status.get('captured_frames')
@@ -59,7 +63,7 @@ def frame_targets(status, now=None):
             or not board.get('valid') or not board.get('metric_enabled') or board.get('sequence') != sequence):
         raise ValueError('请等当前画面显示有效棋盘与 JAKA 位姿，再锁定这一帧。')
     entries = status.get('ball_measurements') or []
-    if not entries or len(entries) != status.get('ball_count'):
+    if (not entries and not allow_empty) or len(entries) != status.get('ball_count'):
         raise ValueError('当前帧没有可锁定的钢珠。')
     targets, ids = [], set()
     for ball in entries:
@@ -74,7 +78,8 @@ def frame_targets(status, now=None):
         if any(math.dist(xy, existing['xy_mm']) < 1.0 for existing in targets):
             raise ValueError('两个钢珠坐标过近，无法生成独立夹取目标。')
         ids.add(identity)
-        targets.append({'track_id': identity, 'xy_mm': xy, 'size_class': ball.get('size_class')})
+        targets.append({'track_id': identity, 'xy_mm': xy, 'size_class': ball.get('size_class'),
+                        'diameter_mm': ball.get('diameter_mm_smoothed')})
     return targets
 
 
@@ -83,6 +88,7 @@ def check_current_targets(locked, current):
     if len(locked) != len(current):
         raise ValueError('钢珠数量已改变，请重新锁定画面。')
     unused = list(current)
+    matched = []
     for entry in locked:
         index = min(range(len(unused)), key=lambda i: math.dist(entry['xy_mm'], unused[i]['xy_mm']))
         observed = unused.pop(index)
@@ -90,6 +96,8 @@ def check_current_targets(locked, current):
             raise ValueError('钢珠位置变化超过 1 mm，请重新锁定画面。')
         if entry.get('size_class') != observed.get('size_class'):
             raise ValueError('钢珠大小分类已变化，请等分类稳定后重新锁定画面。')
+        matched.append(observed)
+    return matched
 
 
 @dataclass(frozen=True)
@@ -163,13 +171,14 @@ def make_plan(teach, placements, ip, targets, open_angle, close_angle,
             point = placements.get('place_poses', {}).get(size)
             if point is None:
                 raise ValueError(f'尚未示教{SIZE_NAMES[size]}放置位。')
-            if difference(reference, validate_point(point))[1] > .25:
+            if difference(reference, validate_point(point))[1] > TAUGHT_POSE_ANGLE_DEG:
                 raise ValueError(f'{SIZE_NAMES[size]}放置位的法兰姿态与观察位差异过大。')
             drops[size] = tuple(point['tcp_mm_rad'])
     actions = [Action('张开夹爪', angle=open_angle)]
     previous = pose
     for ball in targets:
         x, y = ball['xy_mm']
+        x += GRASP_X_OFFSET_MM
         drop = drops[ball['size_class']]
         carry_z = max(grasp_z + LIFT_MM, drop[2] + APPROACH_MM)
         hover = (x, y, max(previous[2], carry_z), *pose[3:])
@@ -202,9 +211,10 @@ def make_return_plan(teach, ip, start, matrix, travel, approach):
     validate_speeds(travel, approach)
     pose, reference, grasp_z = teaching_pose(teach, ip)
     _, angle = difference(reference, matrix)
-    if angle > .25:
-        raise ValueError('当前法兰姿态与观察位差异过大，请先用示教器调整。')
-    return reference, return_actions(pose, start, grasp_z, travel, approach)
+    if angle > TAUGHT_POSE_ANGLE_DEG:
+        raise ValueError(f'当前法兰与观察位的姿态差为 {angle:.3f}°，'
+                         f'超过手动返程允许的 {TAUGHT_POSE_ANGLE_DEG:.2f}°。请用示教器调整。')
+    return matrix, return_actions(pose, start, grasp_z, travel, approach)
 
 
 def return_actions(pose, start, grasp_z, travel, approach):
@@ -238,17 +248,21 @@ class PickCycle:
             checked(self.robot.motion_abort(), '发送软件停止')
             self.active = False
 
-    def check_ready(self, expected):
+    def pose_matrix(self, pose):
+        rotation = checked(self.robot.rpy_to_rot_matrix(list(pose[3:])), '转换计划姿态')
+        return transform(rotation, pose[:3])
+
+    def check_ready(self, expected, expected_matrix):
         rate = ready(self.robot)
         matrix, pose = read_pose(self.robot)
-        if math.dist(pose[:3], expected[:3]) > .5 or difference(self.reference, matrix)[1] > .25:
+        if math.dist(pose[:3], expected[:3]) > .5 or difference(expected_matrix, matrix)[1] > .25:
             raise RuntimeError('实际位姿偏离计划。请用示教器检查当前位置。')
-        return rate, pose
+        return rate, pose, matrix
 
     def run(self):
         robot = self.robot
         yield '正在检查整批路线的逆解。'
-        _, actual = self.check_ready(self.start)
+        _, actual, previous_matrix = self.check_ready(self.start, self.reference)
         seed = np.asarray(checked(robot.get_actual_joint_position(), '读取关节角'), dtype=float)
         if seed.shape != (6,) or not np.isfinite(seed).all():
             raise RuntimeError('控制器关节反馈无效。')
@@ -256,11 +270,18 @@ class PickCycle:
         movements = [item for item in self.actions if item.pose is not None]
         for segment, item in enumerate(movements, 1):
             length = math.dist(previous[:3], item.pose[:3])
-            count = max(1, math.ceil(length / 4))
+            target_matrix = self.pose_matrix(item.pose)
+            rotation_change = difference(previous_matrix, target_matrix)[1]
+            rotation_vector = cv2.Rodrigues(previous_matrix[:3, :3].T @ target_matrix[:3, :3])[0]
+            count = max(1, math.ceil(length / 4), math.ceil(rotation_change / .15))
             yield f'检查路线 {segment}/{len(movements)} · {item.label}'
             for i in range(1, count + 1):
                 xyz = [a + (b - a) * i / count for a, b in zip(previous[:3], item.pose[:3])]
-                solution = np.asarray(checked(robot.kine_inverse(seed.tolist(), [*xyz, *item.pose[3:]]),
+                rpy = item.pose[3:]
+                if rotation_change > .01 and i < count:
+                    rotation = previous_matrix[:3, :3] @ cv2.Rodrigues(rotation_vector * i / count)[0]
+                    rpy = checked(robot.rot_matrix_to_rpy(rotation.tolist()), '转换沿途姿态')
+                solution = np.asarray(checked(robot.kine_inverse(seed.tolist(), [*xyz, *rpy]),
                                               f'{item.label} 沿途逆解'), dtype=float)
                 if (solution.shape != (6,) or not np.isfinite(solution).all()
                         or np.max(np.abs(np.degrees(solution - seed))) > 6):
@@ -268,10 +289,12 @@ class PickCycle:
                 seed = solution
                 yield None
             previous = item.pose
+            previous_matrix = target_matrix
         previous = self.start
+        previous_matrix = self.reference
         for item in self.actions:
             yield item.label
-            rate, actual = self.check_ready(previous)
+            rate, actual, initial_matrix = self.check_ready(previous, previous_matrix)
             if item.angle is not None:
                 send_servo(self.serial_port, item.angle)
                 self.next_due = time.monotonic() + SERVO_WAIT
@@ -281,12 +304,19 @@ class PickCycle:
             end = np.asarray(item.pose[:3])
             direction = end - origin
             distance = float(np.linalg.norm(direction))
-            if distance <= .15:
+            target_matrix = self.pose_matrix(item.pose)
+            rotation_change = difference(initial_matrix, target_matrix)[1]
+            if distance <= .15 and rotation_change <= .15:
                 previous = item.pose
+                previous_matrix = target_matrix
                 continue
             self.active = True
-            checked(robot.linear_move(list(item.pose), 0, False, item.speed), item.label)
-            deadline = time.monotonic() + distance / (item.speed * rate) + 15
+            if distance <= .15:
+                checked(robot.linear_move_extend_ori(list(item.pose), 0, False, min(item.speed, 2.),
+                                                     10., 0., .025, .1), item.label)
+            else:
+                checked(robot.linear_move(list(item.pose), 0, False, item.speed), item.label)
+            deadline = time.monotonic() + max(distance / item.speed, math.radians(rotation_change) / .025) / rate + 15
             settled = 0
             while time.monotonic() < deadline:
                 self.next_due = time.monotonic() + .15
@@ -297,10 +327,12 @@ class PickCycle:
                     raise RuntimeError('运动中控制器速度倍率发生变化。')
                 matrix, pose = read_pose(robot)
                 xyz = np.asarray(pose[:3])
-                fraction = float(np.clip(np.dot(xyz - origin, direction) / distance**2, 0, 1))
-                if math.dist(xyz, origin + fraction * direction) > 1. or difference(self.reference, matrix)[1] > .3:
+                fraction = float(np.clip(np.dot(xyz - origin, direction) / distance**2, 0, 1)) if distance else 0.
+                angle_to_goal = difference(target_matrix, matrix)[1]
+                rotation_path = difference(initial_matrix, matrix)[1] + angle_to_goal
+                if math.dist(xyz, origin + fraction * direction) > 1. or rotation_path > rotation_change + .3:
                     raise RuntimeError(f'{item.label} 偏离规划路径。')
-                at_target = math.dist(xyz, end) <= .3
+                at_target = math.dist(xyz, end) <= .3 and angle_to_goal <= .15
                 stopped = checked(robot.is_in_pos(), '读取到位状态') == 1
                 settled = settled + 1 if stopped and at_target else 0
                 if settled >= 2:
@@ -309,3 +341,4 @@ class PickCycle:
             else:
                 raise RuntimeError(f'{item.label} 等待到位超时。')
             previous = item.pose
+            previous_matrix = target_matrix
